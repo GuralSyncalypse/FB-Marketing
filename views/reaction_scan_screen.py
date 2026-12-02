@@ -333,6 +333,9 @@ class ReactionScanScreen(ctk.CTkFrame):
                 browser_mode="analysis",
             )
             self.current_bot = worker
+            worker.scan_progress = lambda message: self.after(
+                0, lambda text=message: self.lbl_status.configure(text=text)
+            )
             if not worker.start_browser(
                 user_id,
                 user_agent=self.controller.get_user_agent(),

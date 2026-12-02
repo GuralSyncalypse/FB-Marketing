@@ -3,6 +3,9 @@ import json
 import os
 import sys
 import unittest
+from pathlib import Path
+
+from services.comment_extractor import parse_comments_page
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BASE_DIR)
@@ -85,6 +88,30 @@ class CommentGraphQLTest(unittest.TestCase):
         variables = json.loads(args[0])
         self.assertEqual(variables["commentsAfterCount"], -1)
         self.assertIsNone(variables["commentsAfterCursor"])
+
+    def test_v2_page_03_merges_video_patch_and_keeps_pagination(self):
+        folder = Path(BASE_DIR) / "samples/comments/v2"
+        request = json.loads((folder / "requests/request_03.json").read_text(encoding="utf-8"))
+        variables = request["variables"]
+        body = (folder / "responses/response_03.txt").read_text(encoding="utf-8-sig")
+        parts = [json.loads(line) for line in body.splitlines() if line.strip()]
+        self.driver.response = {"parsed_response": {"relay_parts": parts}, "raw_response": body,
+                                "http_status": 200, "content_type": "text/html"}
+        feedback_key = base64.b64decode(variables["id"]).decode().removeprefix("feedback:")
+        response = self.mixin.fetch_comments_page(feedback_key, cursor=variables["commentsAfterCursor"])
+        _, args = self.driver.calls[0]
+        self.assertEqual(json.loads(args[0]), variables)
+        self.assertEqual(args[1], request["doc_id"])
+        target = response["data"]
+        for key in parts[1]["path"]:
+            target = target[key]
+        self.assertIn("width", target)
+        self.assertEqual(target["instream_video_ad_breaks_comet"], parts[1]["data"]["instream_video_ad_breaks_comet"])
+        page = parse_comments_page(response)
+        self.assertEqual(len(page["comments"]), 10)
+        self.assertTrue(response["extensions"]["is_final"])
+        self.assertTrue(page["page_info"]["has_next_page"])
+        self.assertNotEqual(page["page_info"]["end_cursor"], variables["commentsAfterCursor"])
 
     def test_fetch_replies_page_uses_defaults_and_cursor(self):
         self.mixin.fetch_replies_page(

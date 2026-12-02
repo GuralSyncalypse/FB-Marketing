@@ -20,6 +20,8 @@ def load_sample(name):
     if not os.path.exists(path):
         folder = "replies" if "repl" in name else "comments"
         path = os.path.join(BASE_DIR, "samples", folder, name)
+        if folder == "comments" and not os.path.exists(path):
+            path = os.path.join(BASE_DIR, "samples", folder, "v1", name)
     with open(path, encoding="utf-8") as file:
         return json.load(file)
 
@@ -61,6 +63,7 @@ class ParseCommentsTest(unittest.TestCase):
                 BASE_DIR,
                 "samples",
                 "comments",
+                "v1",
                 "comments-payload_2.json",
             )
         with open(payload_path, encoding="utf-8") as file:

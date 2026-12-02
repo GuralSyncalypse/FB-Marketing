@@ -16,6 +16,7 @@ from services.ui_theme import TitledFrame, apply_theme
 from views.dev_screen import DevelopScreen
 from views.comment_scan_screen import CommentScanScreen
 from views.post_screen import PostScreen
+from views.library_screen import LibraryScreen
 from views.post_scan_screen import PostScanScreen
 from views.reaction_scan_screen import ReactionScanScreen
 from views.sms_screen import SmsScreen
@@ -159,6 +160,8 @@ class App(ctk.CTk):
     if getattr(self, "_closing", False):
       return
     self._closing = True
+    if hasattr(self, "library_screen"):
+      self.library_screen.library.db.close()
     print("Đang dừng tác vụ và lưu trạng thái ứng dụng...")
 
     # 1. Yêu cầu dừng + đóng mọi browser đang chạy. Nếu bỏ bước này,
@@ -245,7 +248,7 @@ class App(ctk.CTk):
     # --- TÙY CHỌN DEMO MODE (CHECKBOX) ---
     chk_demo = ctk.CTkCheckBox(
         form_frame,
-        text=" Demo Mode (hiện cửa sổ Chrome)",
+        text=" Hiện cửa sổ Chrome (Demo Mode)",
         variable=chk_demo_var,
     )
     chk_demo.pack(anchor="w", pady=(0, 12))
@@ -636,25 +639,53 @@ class App(ctk.CTk):
     self.notebook = ctk.CTkTabview(self, command=self.on_tab_changed)
     self.notebook.pack(fill="both", expand=True, padx=5, pady=5)
 
-    tab_configs = [
-        ("Share bài", DevelopScreen),
-        ("Đăng bài", PostScreen),
-        ("Bắn SMS", SmsScreen),
+    self.screens = {}
+    self.sections = {}
+    self.screen_sections = {}
+    self.screen_groups = {}
+    collect = self.notebook.add("Thu thập")
+    library = self.notebook.add("Kho dữ liệu")
+    tasks = self.notebook.add("Tác vụ")
+    self.library_screen = LibraryScreen(library, self)
+    for section, parent, screens in [
+      ("Thu thập", collect, [
         ("Quét UID", UidScanScreen),
         ("Quét bài", PostScanScreen),
         ("Quét bình luận", CommentScanScreen),
         ("Quét reaction", ReactionScanScreen),
-    ]
+      ]),
+      ("Tác vụ", tasks, [
+        ("Đăng bài", PostScreen), ("Chia sẻ hàng loạt", DevelopScreen), ("Bắn SMS", SmsScreen),
+      ]),
+    ]:
+      tabs = ctk.CTkTabview(parent, command=self.on_tab_changed)
+      tabs.pack(fill="both", expand=True)
+      self.sections[section] = tabs
+      groups = {}
+      for label, screen_cls in screens:
+        group = None
+        if group:
+          if group not in groups:
+            groups[group] = ctk.CTkTabview(tabs.add(group))
+            groups[group].pack(fill="both", expand=True)
+          self.screen_groups[label] = (group, groups[group])
+          target = groups[group].add(label)
+        else:
+          target = tabs.add(label)
+        self.screens[label] = screen_cls(target, self)
+        self.screen_sections[label] = section
 
-    self.tabs = []
-    self.screens = {}
-
-    for label, screen_cls in tab_configs:
-      tab = self.notebook.add(label)
-      screen = screen_cls(tab, self)
-
-      self.tabs.append(tab)
-      self.screens[label] = screen
+  def open_screen(self, label):
+    section = self.screen_sections[label]
+    self.notebook.set(section)
+    if label in self.screen_groups:
+      group, tabs = self.screen_groups[label]
+      self.sections[section].set(group)
+      tabs.set(label)
+    else:
+      self.sections[section].set(label)
+    self.on_tab_changed()
+    return self.screens[label]
 
   def on_tab_changed(self):
     """Làm mới preview khi chuyển sang tab Quét UID / Quét bài."""
@@ -664,6 +695,11 @@ class App(ctk.CTk):
       return
 
     tab_title = self.notebook.get()
+    if tab_title == "Kho dữ liệu":
+      self.library_screen.refresh()
+      return
+    if tab_title in self.sections:
+      tab_title = self.sections[tab_title].get()
     if tab_title in ("Quét UID", "Quét bài"):
       screen = self.screens.get(tab_title)
       if screen is not None:

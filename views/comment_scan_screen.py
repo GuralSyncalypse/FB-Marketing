@@ -301,6 +301,9 @@ class CommentScanScreen(ctk.CTkFrame):
                 browser_mode="analysis",
             )
             self.current_bot = worker
+            worker.scan_progress = lambda message: self.after(
+                0, lambda text=message: self.lbl_status.configure(text=text)
+            )
             if not worker.start_browser(
                 user_id,
                 user_agent=self.controller.get_user_agent(),
@@ -362,6 +365,14 @@ class CommentScanScreen(ctk.CTkFrame):
                     f"Trạng thái: Đã dừng. Đã lấy {len(comments)} bình luận."
                     f"{output_text}"
                 )
+                color = ERROR_COLOR
+            elif result.get("scan_status") == "source_unreadable":
+                message = f"Trạng thái: Không đọc được bài nguồn.{output_text}"
+                color = ERROR_COLOR
+            elif result.get("page_errors"):
+                errors = result["page_errors"]
+                message = (f"Trạng thái: Hoàn tất một phần. Đã lấy {len(comments)} mục, "
+                           f"{len(errors)} trang lỗi. {errors[0]}{output_text}")
                 color = ERROR_COLOR
             else:
                 message = (

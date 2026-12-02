@@ -4,6 +4,9 @@ import os
 import sys
 import tempfile
 import unittest
+import base64
+from pathlib import Path
+from unittest.mock import Mock
 
 import pandas as pd
 
@@ -62,6 +65,22 @@ class FakeReactionBot(bot.FacebookBot):
 
 
 class CollectReactionsTest(unittest.TestCase):
+    def test_pfbid_url_uses_v2_feedback_without_html_id_guess(self):
+        response = json.loads((Path(BASE_DIR) / "samples/reactions/v2/response_01.txt").read_text(encoding="utf-8-sig"))
+        key = base64.b64decode(response["data"]["node"]["id"]).decode().removeprefix("feedback:")
+        for url in (f"https://www.facebook.com/page/posts/{key}",
+                    f"https://www.facebook.com/permalink.php?story_fbid={key}&id=123"):
+            worker = FakeReactionBot()
+            worker.resolve_post_feedback_id = Mock(side_effect=AssertionError("Unexpected HTML fallback"))
+            worker.reaction_pages = [copy.deepcopy(response)]
+            result = worker.scan_post_reactions_from_url(
+                url, max_reactions=10, reaction_type="ANGRY", save=False, export=False,
+                page_delay_seconds=0,
+            )
+            self.assertEqual(worker.reaction_requests[0][0], key)
+            self.assertEqual(len(result["reactions"]), 10)
+            self.assertEqual(result["post_id"], key)
+
     def setUp(self):
         self.worker = FakeReactionBot()
         first_page = load_sample()

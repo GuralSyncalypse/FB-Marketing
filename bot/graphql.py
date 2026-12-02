@@ -257,9 +257,9 @@ SEARCH_POSTS_DOC_ID = "39411546341825607"
 SEARCH_POSTS_FRIENDLY_NAME = "SearchCometResultsPaginatedResultsQuery"
 GROUP_POSTS_DOC_ID = "28356402754042733"
 GROUP_POSTS_FRIENDLY_NAME = "GroupsCometFeedRegularStoriesPaginationQuery"
-COMMENTS_DOC_ID = "29265821953021786"
+COMMENTS_DOC_ID = "40385465354432907"
 COMMENTS_FRIENDLY_NAME = "CommentsListComponentsPaginationQuery"
-REPLIES_DOC_ID = "29170168959337360"
+REPLIES_DOC_ID = "40986702400914903"
 REPLIES_FRIENDLY_NAME = "Depth1CommentsListPaginationQuery"
 REACTIONS_DOC_ID = "29771866012403077"
 REACTIONS_FRIENDLY_NAME = "CometUFIReactionsDialogTabContentRefetchQuery"
@@ -298,6 +298,41 @@ RECENT_POSTS_URL_FILTER = base64.urlsafe_b64encode(
 ).decode("ascii")
 
 
+def merge_comment_stream(parts):
+    """Apply Relay deferred object patches relative to the initial data object."""
+    root = next((part for part in parts if isinstance(part, dict)
+                 and "path" not in part and "data" in part), None)
+    if root is None:
+        return {"error": "MISSING_GRAPHQL_ROOT", "errors": [
+            err for part in parts if isinstance(part, dict) for err in part.get("errors", [])
+        ]}
+    extensions = root.setdefault("extensions", {})
+    extensions["ndjson_objects"] = len(parts)
+    for part in parts:
+        if not isinstance(part, dict) or part is root:
+            continue
+        if part.get("errors"):
+            root.setdefault("errors", []).extend(part["errors"])
+        if "is_final" in (part.get("extensions") or {}):
+            extensions["is_final"] = part["extensions"]["is_final"]
+        path = part.get("path")
+        patch = part.get("data")
+        if not isinstance(path, list) or not isinstance(patch, dict):
+            continue
+        target = root["data"]
+        for key in path:
+            if isinstance(target, dict) and isinstance(key, str):
+                target = target.get(key)
+            elif isinstance(target, list) and type(key) is int and 0 <= key < len(target):
+                target = target[key]
+            else:
+                target = None
+                break
+        if isinstance(target, dict):
+            target.update(patch)
+    return root
+
+
 def build_comments_variables(
     post_id: str,
     cursor: str = None,
@@ -322,6 +357,8 @@ def build_comments_variables(
         "useDefaultActor": False,
     }
     variables.update(COMMENT_RELAY_PROVIDER_VARIABLES)
+    variables["__relay_internal__pv__CometUFICommentActionLinkStableIDsrelayprovider"] = False
+    variables["__relay_internal__pv__ShowWorkplaceAgentAttributionrelayprovider"] = False
     return variables
 
 
@@ -330,14 +367,15 @@ def build_replies_variables(
     parent_comment_id: str,
     expansion_token: str,
     cursor: str = None,
+    *, feedback_id=None, feed_location="POST_PERMALINK_DIALOG",
 ) -> dict:
     """Dựng variables cho trang reply của một comment cha."""
     variables = {
         "clientKey": None,
         "expansionToken": expansion_token,
-        "feedLocation": "POST_PERMALINK_DIALOG",
+        "feedLocation": feed_location,
         "focusCommentID": None,
-        "id": reply_feedback_global_id(
+        "id": feedback_id or reply_feedback_global_id(
             str(post_id), str(parent_comment_id)
         ),
         "repliesAfterCount": None,
@@ -348,6 +386,8 @@ def build_replies_variables(
         "useDefaultActor": False,
     }
     variables.update(COMMENT_RELAY_PROVIDER_VARIABLES)
+    variables["__relay_internal__pv__CometUFICommentActionLinkStableIDsrelayprovider"] = False
+    variables["__relay_internal__pv__ShowWorkplaceAgentAttributionrelayprovider"] = False
     return variables
 
 
@@ -1163,6 +1203,7 @@ class GraphQLMixin:
         doc_id: str,
         friendly_name: str,
         timeout_seconds: int = 20,
+        capture_raw: bool = False,
     ) -> dict:
         """Gửi một persisted query bất kỳ và trả JSON thô.
 
@@ -1241,26 +1282,33 @@ class GraphQLMixin:
                     signal: controller.signal
                 })
                 .then(async res => {
-                    clearTimeout(timeoutId);
                     const text = await res.text();
+                    clearTimeout(timeoutId);
+                    const finish = parsed => done(arguments[4] ? {
+                        parsed_response: parsed,
+                        raw_response: text,
+                        http_status: res.status,
+                        content_type: res.headers.get('content-type') || ''
+                    } : parsed);
                     const clean = text.replace(/^\\uFEFF/, '').trim();
                     try {
-                        done(JSON.parse(clean));
+                        finish(JSON.parse(clean));
                     } catch(jsonErr) {
                         try {
                             const lines = clean.split(/\\r?\\n/).map(s => s.trim()).filter(Boolean);
                             if (lines.length > 1) {
                                 const objects = lines.map(line => JSON.parse(line));
+                                if (arguments[4]) return finish({relay_parts: objects});
                                 const withData = objects.find(obj => obj && obj.data);
                                 if (withData) {
                                     if (!withData.extensions) withData.extensions = {};
                                     withData.extensions.ndjson_objects = objects.length;
-                                    return done(withData);
+                                    return finish(withData);
                                 }
                             }
                         } catch (streamErr) {}
 
-                        done({
+                        finish({
                             error: "INVALID_JSON_RESPONSE",
                             parse_error: jsonErr.toString(),
                             raw: clean.substring(0, 2000),
@@ -1284,7 +1332,31 @@ class GraphQLMixin:
             str(doc_id),
             str(friendly_name),
             int(timeout_seconds * 1000),
+            capture_raw,
         )
+
+    def _execute_comment_query(self, post_id, variables, doc_id, friendly_name):
+        record = {"operation": friendly_name, "post_id": post_id, "doc_id": doc_id,
+                  "variables": variables}
+        try:
+            response = self._execute_graphql(variables, doc_id, friendly_name, capture_raw=True)
+            if isinstance(response, dict) and "parsed_response" in response:
+                record.update({key: response[key] for key in ("raw_response", "http_status", "content_type")})
+                response = response["parsed_response"]
+                if isinstance(response, dict) and "relay_parts" in response:
+                    response = merge_comment_stream(response["relay_parts"])
+            record["response"] = response
+            return response
+        except Exception as error:
+            record["exception"] = type(error).__name__
+            raise
+        finally:
+            logger = getattr(self, "log_raw_response", None)
+            if logger:
+                try:
+                    logger(record)
+                except OSError as error:
+                    print(f"[GraphQL] Không ghi được log {friendly_name}: {error}")
 
     def fetch_comments_page(
         self,
@@ -1301,7 +1373,7 @@ class GraphQLMixin:
             f"count={count}"
         )
         variables = build_comments_variables(post_id, cursor=cursor, count=count)
-        response = self._execute_graphql(variables, doc_id, friendly_name)
+        response = self._execute_comment_query(post_id, variables, doc_id, friendly_name)
         if isinstance(response, dict) and response.get("error"):
             print(f"[GraphQL] Comments response lỗi: {response.get('error')}")
         return response
@@ -1314,6 +1386,7 @@ class GraphQLMixin:
         cursor: str = None,
         doc_id: str = REPLIES_DOC_ID,
         friendly_name: str = REPLIES_FRIENDLY_NAME,
+        *, feedback_id=None, feed_location="POST_PERMALINK_DIALOG",
     ) -> dict:
         """Lấy một trang reply của comment cha."""
         print(
@@ -1326,8 +1399,9 @@ class GraphQLMixin:
             parent_comment_id,
             expansion_token,
             cursor=cursor,
+            feedback_id=feedback_id, feed_location=feed_location,
         )
-        response = self._execute_graphql(variables, doc_id, friendly_name)
+        response = self._execute_comment_query(post_id, variables, doc_id, friendly_name)
         if isinstance(response, dict) and response.get("error"):
             print(f"[GraphQL] Replies response lỗi: {response.get('error')}")
         return response
@@ -1357,7 +1431,7 @@ class GraphQLMixin:
             reaction_id=reaction_id,
             name_query=name_query,
         )
-        response = self._execute_graphql(variables, doc_id, friendly_name)
+        response = self._execute_comment_query(post_id, variables, doc_id, friendly_name)
         if isinstance(response, dict) and response.get("error"):
             print(
                 f"[GraphQL] Reactions response lỗi: {response.get('error')}"

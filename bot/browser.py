@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
+import subprocess
 import threading
 import time
 
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options as StandardOptions
+from selenium.webdriver.chrome.service import Service
 
 from services.cookie_store import normalize_uid
 from services.login_flow import login_session
@@ -25,6 +28,39 @@ from services.profile_manager import (
 
 from .paths import APP_DIR
 from .profiles import get_profile_manager
+
+
+def cached_chrome_service(options):
+    if os.name != "nt" or os.environ.get("SE_CHROMEDRIVER"):
+        return None
+    cache = Path(os.environ.get("SE_CACHE_PATH") or Path.home() / ".cache" / "selenium")
+    drivers = list((cache / "chromedriver" / "win64").glob("*/chromedriver.exe"))
+    if not drivers:
+        return None
+    for key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        if not os.environ.get(key):
+            continue
+        chrome = Path(os.environ[key]) / "Google/Chrome/Application/chrome.exe"
+        if not chrome.is_file():
+            continue
+        try:
+            version = subprocess.check_output(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                 "(Get-Item -LiteralPath $env:FBM_CHROME_BINARY).VersionInfo.ProductVersion"],
+                env={**os.environ, "FBM_CHROME_BINARY": str(chrome)}, text=True,
+                timeout=4, creationflags=subprocess.CREATE_NO_WINDOW,
+            ).strip().split(".")
+        except (OSError, subprocess.SubprocessError):
+            return None
+        matches = [p for p in drivers if p.parent.name.split(".")[:3] == version[:3]
+                   and all(part.isdecimal() for part in p.parent.name.split("."))]
+        if matches:
+            driver = max(matches, key=lambda p: tuple(map(int, p.parent.name.split("."))))
+            options.binary_location = str(chrome)
+            print(f"[Selenium] Chrome {'.'.join(version)}, driver cache {driver.parent.name}", flush=True)
+            return Service(str(driver))
+        break
+    return None
 
 
 class BrowserMixin:
@@ -262,7 +298,8 @@ class BrowserMixin:
         print(f"[{uid}] [Selenium] Khởi tạo Chrome (profile={profile.mode.value})...")
         self.driver = None
         try:
-            self.driver = webdriver.Chrome(options=options)
+            service = cached_chrome_service(options)
+            self.driver = webdriver.Chrome(options=options, service=service)
         except Exception as e:
             print(f"[{uid}] ❌ Lỗi khởi tạo Chrome Driver: {e}")
             self._abort_start("browser_start_failed")
@@ -270,6 +307,8 @@ class BrowserMixin:
 
         # 4. TRUY CẬP VÀ XỬ LÝ ĐĂNG NHẬP
         try:
+            print(f"[{uid}] Chrome đã mở. Đang kiểm tra phiên đăng nhập...", flush=True)
+            self.driver.set_page_load_timeout(45)
             result = login_session(
                 self.driver,
                 uid,

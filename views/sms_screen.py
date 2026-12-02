@@ -29,6 +29,7 @@ class SmsScreen(ctk.CTkFrame):
 		self.controller = controller
 		self.user_list = []
 		self.current_bot = None
+		self.stop_event = threading.Event()
 		apply_theme()
 		self._build_ui()
 
@@ -208,6 +209,10 @@ class SmsScreen(ctk.CTkFrame):
 			footer_frame, text="Chạy tiến trình", command=self.start_screen_2
 		)
 		self.btn_start.pack(fill="x", ipady=4)
+		self.btn_stop = ctk.CTkButton(footer_frame, text="Dừng", state="disabled", command=self.stop)
+		self.btn_stop.pack(fill="x", pady=4)
+		self.lbl_status = ctk.CTkLabel(footer_frame, text="Sẵn sàng")
+		self.lbl_status.pack(anchor="w")
 
 		# ================= CỘT BÊN PHẢI: DANH SÁCH UIDS =================
 		right_frame = TitledFrame(
@@ -395,8 +400,8 @@ class SmsScreen(ctk.CTkFrame):
 			messagebox.showerror("Lỗi", "Không danh sách uids!")
 			return
 
-		if not content:
-			messagebox.showerror("Lỗi", "Không có nội dung!")
+		if not content and not self.ent_image_path.get().strip():
+			messagebox.showerror("Lỗi", "Hãy nhập nội dung hoặc chọn ảnh.")
 			return
 
 		# daemon=True để khi tắt app tkinter thì tiến trình Selenium này cũng tự tắt theo
@@ -427,6 +432,9 @@ class SmsScreen(ctk.CTkFrame):
 			"user_agent": self.controller.get_user_agent(),
 		}
 		users = list(self.user_list)
+		self.stop_event.clear()
+		self.btn_stop.configure(state="normal")
+		self.lbl_status.configure(text="Đang khởi tạo Chrome…")
 		self.btn_start.configure(state="disabled", text="Đang chạy...")
 		self.progress.set(0)
 
@@ -437,6 +445,11 @@ class SmsScreen(ctk.CTkFrame):
 		)
 		selenium_thread.start()
 
+	def stop(self):
+		self.stop_event.set()
+		self.btn_stop.configure(state="disabled")
+		self.lbl_status.configure(text="Đang dừng sau thao tác hiện tại…")
+
 	def run_selenium_process_s2(self, user, content, users, settings):
 		print(
 			f"\n[Selenium Màn 2] Đang khởi chạy tiến trình ngầm cho UID:"
@@ -445,7 +458,10 @@ class SmsScreen(ctk.CTkFrame):
 
 		obj = None
 		try:
-			obj = bot.FacebookBot(self.controller.is_demo_mode)
+			# Chat needs image previews; scan mode blocks image loading in Chrome.
+			obj = bot.FacebookBot(
+				self.controller.is_demo_mode, browser_mode="analysis"
+			)
 			self.current_bot = obj
 			obj.user_agent = settings["user_agent"]
 			success = obj.start_browser(
@@ -482,10 +498,15 @@ class SmsScreen(ctk.CTkFrame):
 			)
 
 			# Lọc chỉ lấy các file thực sự tồn tại trên ổ đĩa
-			valid_image_paths = [p for p in image_paths if os.path.exists(p)]
+			missing = [p for p in image_paths if not os.path.isfile(p)]
+			if missing:
+				raise ValueError("Không tìm thấy ảnh: " + "; ".join(missing))
+			valid_image_paths = image_paths
 
 			# 2. Vòng lặp gửi tin nhắn
 			for idx, user_data in enumerate(users):
+				if self.stop_event.is_set():
+					break
 				# Trích xuất UID (xử lý cả trường hợp user_data là dict hoặc string)
 				target_uid = (
 					user_data.get("user_id", "")
@@ -506,6 +527,9 @@ class SmsScreen(ctk.CTkFrame):
 						msg_to_send = ai_variant  # Gán kết quả AI trả về
 
 				# Gửi tin nhắn qua Selenium
+				if self.stop_event.is_set():
+					break
+				self.after(0, lambda i=idx + 1: self.lbl_status.configure(text=f"Đang gửi {i}/{total_users}"))
 				success = obj.send_message_via_uid(
 					target_uid,
 					msg_to_send,
@@ -520,28 +544,33 @@ class SmsScreen(ctk.CTkFrame):
 				self.after(0, lambda v=progress_val: self.progress.set(v / 100))
 
 				if idx < total_users - 1:
-					time.sleep(random.uniform(settings["delay_min"], settings["delay_max"]))
+					self.stop_event.wait(random.uniform(settings["delay_min"], settings["delay_max"]))
 
 			# 3. Thông báo kết quả sau khi hoàn thành
 			self.after(
 				0,
 				lambda: messagebox.showinfo(
 					"Thông báo",
-					f"Hoàn thành tiến trình!\nThành công: [{success_count}/{total_users}]",
+					f"{'Đã dừng' if self.stop_event.is_set() else 'Hoàn thành'}\nThành công: [{success_count}/{total_users}]",
 				),
 			)
 
 		except Exception as e:
 			self.after(
 				0,
-				lambda: messagebox.showerror(
-					"Lỗi Tiến Trình", f"Có lỗi xảy ra: {str(e)}"
+				lambda msg=str(e): messagebox.showerror(
+					"Lỗi Tiến Trình", f"Có lỗi xảy ra: {msg}"
 				),
 			)
 		finally:
 			if obj:
-				obj.close()
+				try:
+					obj.close()
+				except Exception:
+					pass
 			self.current_bot = None
+			self.after(0, lambda: self.btn_stop.configure(state="disabled"))
+			self.after(0, lambda: self.lbl_status.configure(text="Đã dừng" if self.stop_event.is_set() else "Đã kết thúc"))
 			self.after(
 				0,
 				lambda: self.btn_start.configure(

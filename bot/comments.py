@@ -8,14 +8,19 @@ và xuất Excel/CSV.
 from __future__ import annotations
 
 import json
+import base64
 import os
 import re
 import time
+from urllib.parse import parse_qs, urlsplit
+from functools import partial
+from selenium.common.exceptions import TimeoutException
 
 import pandas as pd
 
 from services.comment_extractor import (
     CommentParseError,
+    feedback_global_id,
     dedupe_comments,
     parse_comments_page,
     parse_replies_page,
@@ -66,6 +71,50 @@ PAGE_POST_ID_PATTERNS = (
     re.compile(r'"feedback_id"\s*:\s*"(\d+)"'),
     re.compile(r"feedback%3A(\d+)"),
 )
+
+
+def _url_pfbid(target):
+    url = urlsplit(target)
+    if url.hostname and url.hostname.lower() not in {"facebook.com", "www.facebook.com", "m.facebook.com"}:
+        return None
+    path = url.path.strip("/")
+    match = re.fullmatch(r"[^/]+/posts/(pfbid[A-Za-z0-9]+)", path)
+    if match:
+        return match[1]
+    ids = parse_qs(url.query).get("story_fbid", [])
+    if path == "permalink.php" and len(ids) == 1 and re.fullmatch(r"pfbid[A-Za-z0-9]+", ids[0]):
+        return ids[0]
+    return None
+
+
+def _story_feedback_keys(html, post_id):
+    """Collect feedback references owned by this post, skipping nested comments/stories."""
+    keys = set()
+    def visit(value, owner=None):
+        if isinstance(value, list):
+            for child in value:
+                visit(child, owner)
+        elif isinstance(value, dict):
+            if value.get("__typename") in {"Story", "Comment"} or "post_id" in value:
+                owner = str(value.get("post_id") or "")
+            feedback = value.get("feedback")
+            if owner == post_id and isinstance(feedback, dict):
+                try:
+                    decoded = base64.b64decode(feedback.get("id") or "", validate=True).decode()
+                except (ValueError, UnicodeError):
+                    decoded = ""
+                if re.fullmatch(r"feedback:pfbid[A-Za-z0-9]+", decoded):
+                    keys.add(decoded.split(":", 1)[1])
+            for child in value.values():
+                if isinstance(child, (dict, list)):
+                    visit(child, owner)
+    for script in re.findall(r'<script\b[^>]*type=["\']application/json["\'][^>]*>(.*?)</script>', html, re.S | re.I):
+        if post_id in script:
+            try:
+                visit(json.loads(script))
+            except ValueError:
+                continue
+    return keys
 
 
 def _comment_rows(comments: list[dict]) -> list[dict]:
@@ -202,6 +251,33 @@ def export_comments_to_spreadsheet(
 
 
 class CommentMixin:
+    def _report_scan_progress(self, message):
+        callback = getattr(self, "scan_progress", None)
+        if callback:
+            callback(message)
+
+    def _read_comment_page(self, fetch, parse, label, cursor):
+        for attempt in range(1, 4):
+            if self.is_stopped():
+                return None
+            try:
+                return parse(fetch())
+            except (CommentParseError, TimeoutException) as error:
+                detail = f"{label}, cursor={_short(cursor)}: {error}"
+                print(f"[Comments] Lần {attempt}/3: {detail}")
+                self._report_scan_progress(f"{label}: lỗi đọc dữ liệu · lần {attempt}/3")
+                if attempt == 3:
+                    if not hasattr(self, "_comment_page_errors"):
+                        self._comment_page_errors = []
+                    self._comment_page_errors.append(detail)
+                    return None
+                delay = attempt * 3
+                event = getattr(self, "stop_event", None)
+                if event is None:
+                    time.sleep(delay)
+                elif event.wait(delay):
+                    return None
+
     """Điều phối quét bình luận/reply cho ``FacebookBot``."""
 
     def resolve_post_feedback_id(
@@ -284,6 +360,7 @@ class CommentMixin:
         parent_comment_id: str,
         expansion_token: str,
         max_replies: int | None = None,
+        *, feedback_id=None, feed_location="POST_PERMALINK_DIALOG",
     ) -> list[dict]:
         """Lấy toàn bộ reply của một comment cha."""
         if not expansion_token:
@@ -310,17 +387,14 @@ class CommentMixin:
                 f"[Comments] Reply page #{page_number} cho {parent_comment_id}: "
                 f"cursor={_short(cursor)}"
             )
-            response = self.fetch_replies_page(
-                post_id,
-                parent_comment_id,
-                expansion_token,
-                cursor=cursor,
+            page = self._read_comment_page(
+                partial(self.fetch_replies_page, post_id, parent_comment_id, expansion_token,
+                        cursor=cursor, feedback_id=feedback_id, feed_location=feed_location),
+                partial(parse_replies_page, post_id=post_id, parent_comment_id=parent_comment_id),
+                f"reply {parent_comment_id}, trang {page_number}", cursor,
             )
-            page = parse_replies_page(
-                response,
-                post_id=post_id,
-                parent_comment_id=parent_comment_id,
-            )
+            if page is None:
+                break
             added = 0
             for reply in page["replies"]:
                 key = reply.get("comment_id") or reply.get("global_id")
@@ -339,6 +413,7 @@ class CommentMixin:
 
             page_info = page["page_info"]
             cursor = page_info.get("end_cursor")
+            self._report_scan_progress(f"Đang lấy trả lời · {len(replies)} trả lời")
             print(
                 f"[Comments] Reply page #{page_number} cho {parent_comment_id}: "
                 f"+{added} (tổng {len(replies)}), "
@@ -359,6 +434,8 @@ class CommentMixin:
         include_replies: bool = True,
         max_comments: int | None = None,
         max_replies_per_comment: int | None = None,
+        feedback_key: str | None = None,
+        reply_feed_location="POST_PERMALINK_DIALOG",
     ) -> list[dict]:
         """Lấy bình luận top-level và (tùy chọn) reply của một bài/reel.
 
@@ -367,6 +444,34 @@ class CommentMixin:
         ngay sau cha đó.
         """
         top_level = []
+        self._comment_page_errors = []
+        self._verified_comment_post_id = None
+        self._comment_source_read = False
+        def parse_source_page(response):
+            page = parse_comments_page(response)
+            if post_id.startswith("pfbid"):
+                node = response["data"]["node"]
+                if node.get("__typename") != "Feedback" or node.get("id") != feedback_global_id(post_id):
+                    raise CommentParseError("Response không xác nhận Feedback của bài nguồn.")
+                connection = (node.get("comment_rendering_instance_for_feed_location") or {}).get("comments") or {}
+                if not isinstance(connection.get("edges"), list):
+                    raise CommentParseError("Response thiếu danh sách bình luận của bài nguồn.")
+                ids = set()
+                for comment in page["comments"]:
+                    try:
+                        key = base64.b64decode(comment["global_id"], validate=True).decode()
+                    except (ValueError, UnicodeError):
+                        continue
+                    match = re.fullmatch(r"comment:([0-9]+)_[0-9]+", key)
+                    if match:
+                        ids.add(match[1])
+                if self._verified_comment_post_id:
+                    ids.add(self._verified_comment_post_id)
+                if len(ids) > 1:
+                    raise CommentParseError("Các bình luận trả về thuộc nhiều ID bài khác nhau.")
+                self._verified_comment_post_id = next(iter(ids), None)
+            self._comment_source_read = True
+            return page
         seen = set()
         cursor = None
         page_number = 0
@@ -383,8 +488,12 @@ class CommentMixin:
             print(
                 f"[Comments] Comment page #{page_number}: cursor={_short(cursor)}"
             )
-            response = self.fetch_comments_page(post_id, cursor=cursor)
-            page = parse_comments_page(response)
+            page = self._read_comment_page(
+                partial(self.fetch_comments_page, feedback_key or post_id, cursor=cursor),
+                parse_source_page, f"bình luận trang {page_number}", cursor,
+            )
+            if page is None:
+                break
             added = 0
 
             for comment in page["comments"]:
@@ -410,12 +519,17 @@ class CommentMixin:
                 f"next={page_info.get('has_next_page')}, "
                 f"next_cursor={_short(cursor)}"
             )
+            self._report_scan_progress(f"Trang {page_number} · {len(top_level)} bình luận gốc")
 
             if max_comments and len(top_level) >= max_comments:
                 break
             if not page_info.get("has_next_page") or not cursor:
                 break
 
+        if self._verified_comment_post_id:
+            post_id = self._verified_comment_post_id
+            for comment in top_level:
+                comment["post_id"] = post_id
         ordered = []
         for parent in top_level:
             if max_comments and len(ordered) >= max_comments:
@@ -468,6 +582,8 @@ class CommentMixin:
                     parent_id,
                     token,
                     max_replies=reply_limit,
+                    feedback_id=parent.get("feedback_id"),
+                    feed_location=reply_feed_location,
                 )
             )
 
@@ -489,6 +605,7 @@ class CommentMixin:
         post_id: str,
         comments: list[dict],
         source_url: str = "",
+        source_info=None,
     ) -> str:
         """Lưu JSON bình luận vào ``data/<uid>/raw/comments_*.json``."""
         scraped_at = time.strftime("%Y-%m-%dT%H:%M:%S")
@@ -510,10 +627,12 @@ class CommentMixin:
         )
 
         payload = {
+            **(source_info or {}),
             "post_id": str(post_id),
             "source_url": source_url,
             "exported_at": scraped_at,
             "comment_count": len(cleaned),
+            "page_errors": getattr(self, "_comment_page_errors", []),
             "top_level_count": sum(
                 1 for item in cleaned if not item.get("is_reply")
             ),
@@ -541,26 +660,41 @@ class CommentMixin:
         source_url: str = "",
         save: bool = True,
         export: bool = True,
+        feedback_key: str | None = None,
     ) -> dict:
         """Quét bình luận và (mặc định) lưu JSON + Excel/CSV.
 
         Trả về dict gồm ``post_id``, ``comments``, ``json_path`` và
         ``export_paths``.
         """
+        path = urlsplit(source_url).path.lower()
+        media_viewer = re.search(r"(?:^|/)(?:reels?|videos|watch|photo(?:\.php)?)(?:/|$)", path)
         comments = self.collect_post_comments(
             post_id,
             include_replies=include_replies,
             max_comments=max_comments,
             max_replies_per_comment=max_replies_per_comment,
+            feedback_key=feedback_key,
+            reply_feed_location="COMET_MEDIA_VIEWER" if media_viewer else "POST_PERMALINK_DIALOG",
         )
         print(
             f"[Comments] Chuẩn bị lưu kết quả post {post_id}: "
             f"{len(comments)} mục."
         )
+        source_info = {
+            "source_pfbid": _url_pfbid(source_url),
+            "requested_feedback_id": feedback_global_id(feedback_key or post_id),
+            "verified_post_id": self._verified_comment_post_id,
+            "scan_status": ("source_unreadable" if self._comment_page_errors and not self._comment_source_read
+                            else "partial" if self._comment_page_errors or self.is_stopped() else "complete"),
+        }
+        post_id = self._verified_comment_post_id or post_id
         result = {
+            **source_info,
             "post_id": str(post_id),
             "source_url": source_url,
             "comments": comments,
+            "page_errors": getattr(self, "_comment_page_errors", []),
             "json_path": None,
             "export_paths": {},
         }
@@ -569,7 +703,7 @@ class CommentMixin:
             return result
 
         json_path = self._save_comments_json(
-            post_id, comments, source_url=source_url
+            post_id, comments, source_url=source_url, source_info=source_info
         )
         result["json_path"] = json_path
 
@@ -597,14 +731,27 @@ class CommentMixin:
     ) -> dict:
         """Quét bình luận từ URL/ID bài viết (hỗ trợ cả Reel)."""
         print(f"[Comments] Nhận yêu cầu quét từ: {post_url_or_id}")
-        post_id = self.resolve_post_feedback_id(post_url_or_id)
-        print(f"[Comments] Dùng post_id={post_id} để gọi GraphQL comments.")
+        target = str(post_url_or_id).strip()
+        pfbid = _url_pfbid(target)
+        post_id = pfbid or self.resolve_post_feedback_id(post_url_or_id)
+        if target.isdigit():
+            target = f"https://www.facebook.com/{post_id}"
+        elif not re.match(r"^https?://", target, re.I):
+            target = "https://www.facebook.com/" + target.lstrip("/")
+        if self.driver.current_url != target:
+            self.driver.get(target)
+        keys = {pfbid} if pfbid else _story_feedback_keys(self.driver.page_source, post_id)
+        if len(keys) > 1:
+            raise ValueError("Tìm thấy nhiều feedback ID cho cùng bài viết.")
+        feedback_key = next(iter(keys), None)
+        print(f"[Comments] post_id={post_id}, feedback={feedback_key or post_id}")
         result = self.scan_post_comments(
             post_id,
             include_replies=include_replies,
             max_comments=max_comments,
             max_replies_per_comment=max_replies_per_comment,
             source_url=str(post_url_or_id or ""),
+            feedback_key=feedback_key,
             save=save,
             export=export,
         )

@@ -8,6 +8,7 @@ xuất Excel/CSV.
 from __future__ import annotations
 
 import json
+import base64
 import os
 import random
 import re
@@ -16,12 +17,15 @@ import time
 import pandas as pd
 
 from services.reaction_extractor import (
+    ReactionParseError,
     dedupe_reactions,
     normalize_reaction_type,
     parse_reactions_page,
 )
 
 from .paths import APP_DIR
+from .comments import _url_pfbid
+from services.comment_extractor import feedback_global_id
 
 
 # Nghỉ giữa các trang để tránh bắn GraphQL quá nhanh (giây).
@@ -207,6 +211,8 @@ class ReactionMixin:
         if expected_type in {"", "ALL", "TAT CA", "TẤT CẢ"}:
             expected_type = None
         expected_id = str(reaction_id) if reaction_id else None
+        query_key = post_id
+        resolved_feedback = None
 
         print(
             f"[Reactions] Bắt đầu quét reaction cho post {post_id} "
@@ -224,7 +230,7 @@ class ReactionMixin:
                 f"cursor={_short(cursor)}"
             )
             response = self.fetch_reactions_page(
-                post_id,
+                query_key,
                 cursor=cursor,
                 count=page_size,
                 reaction_type=reaction_type,
@@ -232,6 +238,23 @@ class ReactionMixin:
                 name_query=name_query,
             )
             page = parse_reactions_page(response, post_id=str(post_id))
+            if str(post_id).startswith("pfbid"):
+                node = response["data"]["node"]
+                returned_id = page["post_feedback_id"]
+                try:
+                    decoded = base64.b64decode(returned_id, validate=True).decode("utf-8")
+                except (ValueError, UnicodeError):
+                    decoded = ""
+                if (node.get("__typename") != "Feedback"
+                        or not re.fullmatch(r"feedback:(?:pfbid[A-Za-z0-9]+|[0-9]+)", decoded)
+                        or (resolved_feedback is not None and returned_id != resolved_feedback)
+                        or not isinstance((node.get("reactors") or {}).get("edges"), list)):
+                    raise ReactionParseError("Response reaction không khớp Feedback của bài nguồn.")
+                if resolved_feedback is None:
+                    resolved_feedback = returned_id
+                    query_key = decoded.split(":", 1)[1]
+                    if query_key != post_id:
+                        print(f"[Reactions] Dùng feedback ID Facebook trả về: {query_key}")
             added = 0
 
             for reaction in page["reactions"]:
@@ -271,6 +294,9 @@ class ReactionMixin:
                 f"next={page_info.get('has_next_page')}, "
                 f"next_cursor={_short(cursor)}"
             )
+            callback = getattr(self, "scan_progress", None)
+            if callback:
+                callback(f"Trang {page_number} · {len(collected)} người đã tương tác")
 
             if max_reactions and len(collected) >= max_reactions:
                 break
@@ -428,7 +454,7 @@ class ReactionMixin:
     ) -> dict:
         """Quét reaction từ URL/ID bài viết (hỗ trợ cả Reel)."""
         print(f"[Reactions] Nhận yêu cầu quét từ: {post_url_or_id}")
-        post_id = self.resolve_post_feedback_id(
+        post_id = _url_pfbid(str(post_url_or_id).strip()) or self.resolve_post_feedback_id(
             post_url_or_id, log_prefix="Reactions"
         )
         print(

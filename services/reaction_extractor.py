@@ -16,7 +16,7 @@ class ReactionParseError(ValueError):
 
 
 # Facebook đã đổi tên reaction CARE thành SUPPORT nhưng vẫn dùng chung ID.
-REACTION_TYPE_ALIASES = {"SUPPORT": "CARE"}
+REACTION_TYPE_ALIASES = {"SUPPORT": "CARE", "ANGER": "ANGRY"}
 
 
 def normalize_reaction_type(value) -> str:

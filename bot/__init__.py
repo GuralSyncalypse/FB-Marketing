@@ -58,7 +58,7 @@ from .graphql import (
 from .paths import APP_DIR, BASE_DIR
 from .profiles import get_profile_manager
 
-IS_TEST = False
+IS_TEST = True
 
 # Thời gian chờ Facebook tải lại feed sau khi bật filter "Bài đăng gần đây".
 RECENT_POSTS_SETTLE_SECONDS = 1.5
@@ -1878,7 +1878,17 @@ class FacebookBot(
                 human_delay(0.5, 1.2) # Do dự một chút trước khi bấm gửi
 
             except Exception as e:
-                raise Exception(f"[INPUT_MESSAGE_FAILED] UID={uid}") from e
+                raise Exception(f"[INPUT_MESSAGE_FAILED] UID={uid}: {type(e).__name__}: {e}") from e
+
+            if image_paths:
+                try:
+                    from .chat_images import paste_chat_images
+                    paste_chat_images(self.driver, chatbox, image_paths)
+                    print(f"[SMS] Đã dán {len(image_paths)} ảnh vào chat")
+                except Exception as e:
+                    raise RuntimeError(
+                        f"[ATTACH_IMAGE_FAILED] UID={uid}: {type(e).__name__}: {e}"
+                    ) from e
 
             # =========================
             # SEND MESSAGE
