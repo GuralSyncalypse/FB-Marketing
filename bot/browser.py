@@ -42,6 +42,7 @@ class BrowserMixin:
         on_save_batch=None,
         browser_mode="scan",
         profile_mode=None,
+        capture_network=False,
     ):
         self.driver = None
         self.user_agent = None
@@ -60,6 +61,7 @@ class BrowserMixin:
 
         # --- Vòng đời profile / session ---
         self.profile_mode = profile_mode
+        self.capture_network = capture_network
         self._session = None
         self._uid_mutex = None
         self._profile_path = None
@@ -217,6 +219,8 @@ class BrowserMixin:
         visualize = getattr(self, "visualize", True)
 
         options = StandardOptions()
+        if self.capture_network:
+            options.set_capability("goog:loggingPrefs", {"performance": "ALL"})
         options.add_argument(f"--user-data-dir={profile_path}")
         options.add_argument("--disable-blink-features=AutomationControlled")
 

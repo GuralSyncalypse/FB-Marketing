@@ -1,0 +1,2 @@
+sample.json: một request thực khi thực hiện share 1 bài vào trang cá nhân
+sample-2.json: một request thực khi thực hiện share 1 bài vào group

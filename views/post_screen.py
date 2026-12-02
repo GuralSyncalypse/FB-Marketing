@@ -1,12 +1,14 @@
 import os
 import shutil
 import threading
+import time
 
 import customtkinter as ctk
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
 import bot
+from bot.graphql import parse_share_link
 from services.ui_theme import (
     BG_PANEL,
     SELECT_COLOR,
@@ -33,6 +35,27 @@ class PostScreen(ctk.CTkFrame):
     def _build_ui(self):
         left_frame = TitledFrame(self.parent, title=" Nội dung bài đăng ")
         left_frame.pack(side="left", fill="both", expand=True, padx=10, pady=10)
+
+        self.mode = ctk.CTkSegmentedButton(
+            left_frame.body, values=["Đăng bài", "Chia sẻ"], command=self._set_mode,
+        )
+        self.mode.set("Đăng bài")
+        self.mode.pack(fill="x", pady=(0, 8))
+        self.share_options = ctk.CTkFrame(left_frame.body)
+        share_row = ctk.CTkFrame(self.share_options, fg_color="transparent")
+        share_row.pack(fill="x")
+        self.share_id = ctk.CTkEntry(share_row, placeholder_text="Dán link Facebook hoặc nhập ID")
+        self.share_id.pack(side="left", fill="x", expand=True, padx=4)
+        self.share_destination = ctk.CTkOptionMenu(
+            share_row, values=["Group đã chọn", "Trang cá nhân (Bạn bè)"],
+        )
+        self.share_destination.pack(side="left", padx=4)
+        ctk.CTkLabel(
+            self.share_options,
+            text="Dán link bài viết hoặc nhập ID Reel. App tự nhận dạng nguồn.",
+            text_color=TEXT_MUTED,
+            wraplength=440,
+        ).pack(side="bottom", anchor="w", padx=4, pady=4)
 
         ctk.CTkLabel(left_frame.body, text="Nội dung bài viết:").pack(
             anchor="w", pady=(0, 4)
@@ -62,7 +85,7 @@ class PostScreen(ctk.CTkFrame):
         self.btn_start = ctk.CTkButton(
             btn_row,
             text="Đăng bài",
-            command=self.start_posting
+            command=self._start_selected_mode
         )
         self.btn_start.grid(row=0, column=1, sticky="ew", padx=(6, 0))
 
@@ -75,6 +98,7 @@ class PostScreen(ctk.CTkFrame):
         self.lbl_status.pack(anchor="w")
 
         right_frame = TitledFrame(self.parent, title=" Tệp đính kèm ")
+        self.attachment_frame = right_frame
         right_frame.pack(side="right", fill="both", padx=10, pady=10)
 
         ctk.CTkLabel(
@@ -113,6 +137,131 @@ class PostScreen(ctk.CTkFrame):
             text="Xóa tất cả",
             command=self.clear_files
         ).pack(side="left", fill="x", expand=True, padx=(4, 0))
+
+    def _set_mode(self, mode):
+        sharing = mode == "Chia sẻ"
+        if sharing:
+            self.share_options.pack(fill="x", pady=(0, 8), after=self.mode)
+            self.attachment_frame.pack_forget()
+            self.btn_select_images.grid_remove()
+        else:
+            self.share_options.pack_forget()
+            self.attachment_frame.pack(side="right", fill="both", padx=10, pady=10)
+            self.btn_select_images.grid()
+        self.btn_start.configure(text=mode)
+
+    def _start_selected_mode(self):
+        if self.mode.get() == "Chia sẻ":
+            self.start_sharing()
+        else:
+            self.start_posting()
+
+    def start_sharing(self):
+        uid = self.controller.ent_uid_shared.get().strip()
+        post_id = self.share_id.get().strip()
+        personal = self.share_destination.get() == "Trang cá nhân (Bạn bè)"
+        content = self.txt_content.get("1.0", tk.END).strip()
+        if content == "Nhập nội dung bài viết tại đây...":
+            content = ""
+        if not uid or uid == self.controller.empty_uid:
+            messagebox.showerror("Lỗi", "Vui lòng nhập UID trước khi chia sẻ.")
+            return
+        if not post_id:
+            messagebox.showerror("Lỗi", "Vui lòng nhập ID nguồn.")
+            return
+        if "://" in post_id:
+            try:
+                source_kind, post_id = parse_share_link(post_id)
+            except ValueError as error:
+                messagebox.showerror("Link Facebook", str(error))
+                return
+        else:
+            source_kind = "reel"
+        destinations = {None: "Trang cá nhân"} if personal else {
+            str(group["id"]).strip(): group.get("name") or str(group["id"])
+            for group in getattr(self.controller, "groups_data", [])
+            if group.get("checked") and str(group.get("id") or "").strip()
+        }
+        if not destinations:
+            messagebox.showerror("Lỗi", "Vui lòng chọn ít nhất một group.")
+            return
+        self.mode.configure(state="disabled")
+        self.btn_start.configure(state="disabled", text="Đang chia sẻ...")
+        threading.Thread(
+            target=self.run_sharing,
+            args=(uid, post_id, content, destinations, self.controller.get_user_agent(),
+                  self.controller.is_demo_mode, source_kind),
+            daemon=True,
+        ).start()
+
+    def run_sharing(self, uid, post_id, content, destinations, user_agent, demo,
+                    source_kind):
+        driver = None
+        results = []
+        try:
+            if demo or bot.IS_TEST:
+                self.after(0, lambda: messagebox.showinfo(
+                    "Chế độ thử nghiệm", "Không gửi bài chia sẻ trong chế độ demo/test.",
+                ))
+                return
+            driver = bot.FacebookBot(
+                demo, capture_network=source_kind in {"short", "permalink", "reel"},
+            )
+            self.current_bot = driver
+            if not driver.start_browser(uid, user_agent=user_agent):
+                message = driver.get_start_error_message()
+                self.after(0, lambda msg=message: messagebox.showerror("Lỗi", msg))
+                return
+            lookup_start = time.monotonic()
+            redirected = source_kind == "short"
+            if redirected:
+                self.after(0, lambda: self.lbl_status.configure(
+                    text="Đang mở link rút gọn...", text_color=status_color("orange"),
+                ))
+                source_kind, post_id = driver.resolve_short_share_link(post_id)
+            source = "Group" if source_kind == "group" else "Page"
+            if source_kind in {"permalink", "reel"}:
+                self.after(0, lambda: self.lbl_status.configure(
+                    text="Đang tra ID Share...", text_color=status_color("orange"),
+                ))
+                if source_kind == "permalink":
+                    post_id = driver.resolve_permalink_share_id(post_id, already_open=redirected)
+                else:
+                    post_id = driver.resolve_reel_share_id(post_id, already_open=redirected)
+                print(f"[Share] resolved share_id={post_id}")
+            print(f"[Share] Tra nguồn {source_kind}: {time.monotonic() - lookup_start:.2f}s")
+            for index, (group_id, name) in enumerate(destinations.items(), 1):
+                progress = f"Đang chia sẻ {index}/{len(destinations)} - {name}"
+                self.after(0, lambda msg=progress: self.lbl_status.configure(
+                    text=msg, text_color=status_color("orange"),
+                ))
+                send_start = time.monotonic()
+                try:
+                    status, url = driver.share_story_graphql(uid, source, post_id, content, group_id)
+                except Exception as error:
+                    print(
+                        f"[Share] post={post_id} target={group_id or 'personal'}: "
+                        f"{type(error).__name__}"
+                    )
+                    status, url = "Chưa xác nhận", None
+                print(f"[Share] {name}: {status} ({time.monotonic() - send_start:.2f}s)")
+                results.append(f"{name}: {status}" + (f"\n{url}" if url else ""))
+            summary = "\n\n".join(results)
+            self.after(0, lambda: messagebox.showinfo("Kết quả chia sẻ", summary))
+        except Exception as error:
+            self.after(0, lambda msg=str(error): messagebox.showerror("Lỗi chia sẻ", msg))
+        finally:
+            try:
+                if driver:
+                    driver.close()
+            finally:
+                self.current_bot = None
+                self.after(0, self._finish_sharing)
+
+    def _finish_sharing(self):
+        self.mode.configure(state="normal")
+        self.btn_start.configure(state="normal", text="Chia sẻ")
+        self.lbl_status.configure(text="Trạng thái: Sẵn sàng", text_color=status_color("blue"))
 
     def select_images(self):
         file_paths = filedialog.askopenfilenames(
@@ -172,6 +321,7 @@ class PostScreen(ctk.CTkFrame):
             messagebox.showerror("Lỗi", "Vui lòng chọn ít nhất 1 group trong danh sách Groups trước khi đăng bài.")
             return
 
+        self.mode.configure(state="disabled")
         self.btn_start.configure(state="disabled", text="Đang đăng...")
         self.btn_select_images.configure(state="disabled")
         self.lbl_status.configure(text="Trạng thái: Đang khởi chạy...", text_color=status_color("orange"))
@@ -254,5 +404,6 @@ class PostScreen(ctk.CTkFrame):
                 except Exception:
                     pass
             self.current_bot = None
+            self.after(0, lambda: self.mode.configure(state="normal"))
             self.after(0, lambda: self.btn_start.configure(state="normal", text="Đăng bài"))
             self.after(0, lambda: self.btn_select_images.configure(state="normal"))

@@ -58,6 +58,8 @@ from .graphql import (
 from .paths import APP_DIR, BASE_DIR
 from .profiles import get_profile_manager
 
+IS_TEST = False
+
 # Thời gian chờ Facebook tải lại feed sau khi bật filter "Bài đăng gần đây".
 RECENT_POSTS_SETTLE_SECONDS = 1.5
 
@@ -1885,7 +1887,8 @@ class FacebookBot(
                 print("[+] Đang gửi tin nhắn...")
 
                 # Giả lập nhấn ENTER để gửi tin nhắn một cách tự nhiên
-                chatbox.send_keys(Keys.ENTER)
+                if not IS_TEST:
+                    chatbox.send_keys(Keys.ENTER)
                 
                 human_delay(1.5, 3.0) # Đợi tin nhắn chuyển trạng thái "Đã gửi"
                 print("[🔑] Gửi thành công!")
@@ -2044,14 +2047,17 @@ class FacebookBot(
             post_btn = WebDriverWait(self.driver, 10).until(
                 EC.element_to_be_clickable((By.XPATH, post_btn_xpath))
             )
-            
-            post_btn.click()
+
+            # Đăng bài
+            if not IS_TEST:
+                post_btn.click()
 
             return True
         except Exception as e:
             print(e)
             return False
 
+    # Create a post based on page ID
     def create_post(self, id, content="", img_paths=[]):
         self.driver.get(f"https://www.facebook.com/groups/{id}")
         post_box_xpath = "//span[contains(text(),'mind') or contains(text(),'nghĩ gì') or contains(text(),'something') or contains(text(),'viết gì')]"
@@ -2139,10 +2145,6 @@ class FacebookBot(
         # """, editor, content)
 
         # Thêm ảnh
-        if not img_paths:
-            print("Không tìm thấy ảnh!")
-            return
-
         valid_file = 'image/*,image/heif,image/heic,video/*,video/mp4,video/x-m4v,video/x-matroska,.mkv,.avi,.wmv,.mov,.flv,.webm,.3gp,.3g2,.mts,.m2ts,.vob,.divx,.f4v,.ogv'
         file_input = composer.find_element(
             By.XPATH,
@@ -2166,21 +2168,18 @@ class FacebookBot(
         # Di chuột mồi đến nút trước khi click (Sử dụng ActionChains nếu cần thiết)
         time.sleep(random.uniform(0.7, 1.5)) 
 
-        # post_btn.click()
-        print("Đã đăng bài!")
-
         # Nút đăng bài
         post_btn = composer.find_element(
             By.XPATH,
             ".//div[@aria-label='Post']"
         )
 
-        #post_btn.click()
-
         actions = ActionChains(self.driver)
         actions.move_to_element(post_btn).perform() # Rê chuột đến ô đăng bài
         time.sleep(random.uniform(0.3, 0.7))        # Giữ chuột ở đó một tí
-        #actions.click(post_btn).perform()                   # Bấm chuột
+        
+        if not IS_TEST:
+            actions.click(post_btn).perform()                   # Bấm chuột
         
         print("Hoàn tất đăng bài")
         return True
