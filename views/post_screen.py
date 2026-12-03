@@ -232,6 +232,7 @@ class PostScreen(ctk.CTkFrame):
         try:
             driver = bot.FacebookBot(
                 demo, capture_network=source_kind in {"short", "permalink", "reel"},
+                stop_event=self.stop_event,
             )
             self.current_bot = driver
             if not driver.start_browser(uid, user_agent=user_agent):
@@ -376,7 +377,8 @@ class PostScreen(ctk.CTkFrame):
                 text_color=status_color("orange")
             ))
 
-            driver = bot.FacebookBot(self.controller.is_demo_mode)
+            driver = bot.FacebookBot(self.controller.is_demo_mode,
+                                     browser_mode="analysis", stop_event=self.stop_event)
             self.current_bot = driver
             driver.user_agent = self.controller.user_agent
 

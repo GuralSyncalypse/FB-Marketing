@@ -1336,21 +1336,27 @@ class GraphQLMixin:
         )
 
     def _execute_comment_query(self, post_id, variables, doc_id, friendly_name):
+        import time
+        started = time.perf_counter()
         record = {"operation": friendly_name, "post_id": post_id, "doc_id": doc_id,
                   "variables": variables}
         try:
             response = self._execute_graphql(variables, doc_id, friendly_name, capture_raw=True)
+            record["request_ms"] = round((time.perf_counter() - started) * 1000, 2)
+            parse_started = time.perf_counter()
             if isinstance(response, dict) and "parsed_response" in response:
                 record.update({key: response[key] for key in ("raw_response", "http_status", "content_type")})
                 response = response["parsed_response"]
                 if isinstance(response, dict) and "relay_parts" in response:
                     response = merge_comment_stream(response["relay_parts"])
             record["response"] = response
+            record["merge_ms"] = round((time.perf_counter() - parse_started) * 1000, 2)
             return response
         except Exception as error:
             record["exception"] = type(error).__name__
             raise
         finally:
+            record["total_ms"] = round((time.perf_counter() - started) * 1000, 2)
             logger = getattr(self, "log_raw_response", None)
             if logger:
                 try:

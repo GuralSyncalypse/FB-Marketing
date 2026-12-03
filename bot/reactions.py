@@ -206,6 +206,7 @@ class ReactionMixin:
         collected = []
         seen = set()
         cursor = None
+        cursors = set()
         page_number = 0
         expected_type = normalize_reaction_type(reaction_type)
         if expected_type in {"", "ALL", "TAT CA", "TẤT CẢ"}:
@@ -224,6 +225,10 @@ class ReactionMixin:
             if self.is_stopped():
                 print("[Reactions] Đã yêu cầu dừng khi đang lấy reaction.")
                 break
+            if cursor in cursors:
+                print("[Reactions] Dừng: cursor lặp; dữ liệu từng trang đã lưu checkpoint.")
+                break
+            cursors.add(cursor)
             page_number += 1
             print(
                 f"[Reactions] Reaction page #{page_number}: "
@@ -237,7 +242,9 @@ class ReactionMixin:
                 reaction_id=reaction_id,
                 name_query=name_query,
             )
+            parse_started = time.perf_counter()
             page = parse_reactions_page(response, post_id=str(post_id))
+            print(f"[Perf] reactions parse_ms={(time.perf_counter() - parse_started) * 1000:.1f}")
             if str(post_id).startswith("pfbid"):
                 node = response["data"]["node"]
                 returned_id = page["post_feedback_id"]
@@ -288,6 +295,9 @@ class ReactionMixin:
 
             page_info = page["page_info"]
             cursor = page_info.get("end_cursor")
+            from services.performance import journal_page
+            journal_page(self, "reactions", post_id, page_number,
+                         collected[-added:] if added else [], cursor)
             print(
                 f"[Reactions] Reaction page #{page_number}: +{added} "
                 f"(tổng {len(collected)}), "
@@ -391,7 +401,7 @@ class ReactionMixin:
         name_query: str = None,
         source_url: str = "",
         save: bool = True,
-        export: bool = True,
+        export: bool = False,
         page_delay_seconds: float = REACTION_PAGE_DELAY_SECONDS,
     ) -> dict:
         """Quét reaction và (mặc định) lưu JSON + Excel/CSV."""
@@ -427,18 +437,6 @@ class ReactionMixin:
         )
         result["json_path"] = json_path
 
-        if export:
-            print("[Reactions] Bắt đầu xuất CSV/XLSX...")
-            output_dir = self.exports_dir or os.path.join(
-                APP_DIR, "data", "processed"
-            )
-            result["export_paths"] = export_reactions_to_spreadsheet(
-                json_path, output_dir=output_dir
-            )
-            print(
-                f"[Reactions] Xuất xong: "
-                f"{result['export_paths'] or 'không có file'}"
-            )
         return result
 
     def scan_post_reactions_from_url(
@@ -449,7 +447,7 @@ class ReactionMixin:
         reaction_id: str = None,
         name_query: str = None,
         save: bool = True,
-        export: bool = True,
+        export: bool = False,
         page_delay_seconds: float = REACTION_PAGE_DELAY_SECONDS,
     ) -> dict:
         """Quét reaction từ URL/ID bài viết (hỗ trợ cả Reel)."""

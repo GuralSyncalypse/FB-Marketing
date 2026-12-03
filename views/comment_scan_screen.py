@@ -28,6 +28,7 @@ class CommentScanScreen(ctk.CTkFrame):
         self.stop_event = threading.Event()
         self.current_bot = None
         self.comments = []
+        self._render_source = None
 
         apply_theme()
         self._build_ui()
@@ -126,8 +127,7 @@ class CommentScanScreen(ctk.CTkFrame):
         ctk.CTkLabel(
             output_box.body,
             text=(
-                "Kết quả được lưu JSON trong data/<uid>/raw; Excel và CSV "
-                "trong data/<uid>/exports."
+                "Kết quả tự lưu vào Kho dữ liệu. Xuất CSV/Excel tại kho."
             ),
             text_color=TEXT_MUTED,
             font=ctk.CTkFont(size=11, slant="italic"),
@@ -161,6 +161,8 @@ class CommentScanScreen(ctk.CTkFrame):
             anchor="w",
         )
         self.lbl_status.pack(anchor="w", pady=(10, 0))
+        ctk.CTkButton(self.lbl_status.master, text="Xem trong kho",
+                      command=lambda: self.controller.open_library("Bình luận", getattr(self.current_bot, "_collection_run", getattr(self, "last_collection_run", "")))).pack(anchor="w", pady=4)
 
         right_frame = TitledFrame(
             self.parent, title=" Kết quả bình luận "
@@ -269,6 +271,9 @@ class CommentScanScreen(ctk.CTkFrame):
             f"max_replies={config['max_replies_per_comment']}"
         )
         self.stop_event.clear()
+        self._render_source = None
+        from services.performance import LatestProgress
+        self.scan_progress = LatestProgress(self.lbl_status)
         self.comments = []
         self.tree_results.delete(*self.tree_results.get_children())
         self.btn_start.configure(state="disabled", text="Đang mở Facebook...")
@@ -301,9 +306,7 @@ class CommentScanScreen(ctk.CTkFrame):
                 browser_mode="analysis",
             )
             self.current_bot = worker
-            worker.scan_progress = lambda message: self.after(
-                0, lambda text=message: self.lbl_status.configure(text=text)
-            )
+            worker.scan_progress = self.scan_progress
             if not worker.start_browser(
                 user_id,
                 user_agent=self.controller.get_user_agent(),
@@ -337,7 +340,7 @@ class CommentScanScreen(ctk.CTkFrame):
                     "max_replies_per_comment"
                 ],
                 save=True,
-                export=True,
+                export=False,
             )
             comments = result.get("comments") or []
             self.comments = comments
@@ -347,18 +350,9 @@ class CommentScanScreen(ctk.CTkFrame):
             )
             self.after(0, lambda items=comments: self._render_results(items))
 
-            output_parts = []
-            json_path = result.get("json_path")
-            export_paths = result.get("export_paths") or {}
-            if json_path:
-                output_parts.append(f"JSON: {json_path}")
-            if export_paths.get("csv"):
-                output_parts.append(f"CSV: {export_paths['csv']}")
-            if export_paths.get("xlsx"):
-                output_parts.append(f"Excel: {export_paths['xlsx']}")
-            output_text = (
-                "\n" + "\n".join(output_parts) if output_parts else ""
-            )
+            totals = getattr(worker, "collection_totals", {})
+            output_text = f" · Kho: {totals.get('new', 0)} mới, {totals.get('duplicate', 0)} đã có."
+
 
             if self.stop_event.is_set():
                 message = (
@@ -403,12 +397,14 @@ class CommentScanScreen(ctk.CTkFrame):
                 ),
             )
         finally:
+            self.scan_progress.close()
             if worker:
                 try:
                     worker.close()
                 except Exception:
                     pass
             print("[CommentScan] Đã đóng browser và kết thúc tác vụ.")
+            self.last_collection_run = getattr(self.current_bot, "_collection_run", "")
             self.current_bot = None
             self.after(
                 0,
@@ -418,9 +414,15 @@ class CommentScanScreen(ctk.CTkFrame):
             )
             self.after(0, lambda: self.btn_stop.configure(state="disabled"))
 
-    def _render_results(self, comments):
-        self.tree_results.delete(*self.tree_results.get_children())
-        for index, comment in enumerate(comments):
+    def _render_results(self, comments, start=0):
+        import time
+        started = time.perf_counter()
+        if start == 0:
+            self._render_source = comments
+            self.tree_results.delete(*self.tree_results.get_children())
+        if self._render_source is not comments:
+            return
+        for index, comment in enumerate(comments[start:start + 100], start):
             is_reply = bool(comment.get("is_reply"))
             depth = int(comment.get("depth") or 0)
             content = str(comment.get("content") or "").replace("\n", " ")
@@ -447,6 +449,10 @@ class CommentScanScreen(ctk.CTkFrame):
                 ),
                 tags=("reply",) if is_reply else (),
             )
+
+        if start + 100 < len(comments):
+            self.after(10, lambda: self._render_results(comments, start + 100))
+        print(f"[Perf] comments render_rows={len(comments[start:start + 100])} render_ms={(time.perf_counter() - started) * 1000:.1f}")
 
     def _open_selected_link(self, _event=None):
         selection = self.tree_results.selection()

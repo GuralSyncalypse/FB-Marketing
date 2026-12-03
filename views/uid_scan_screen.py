@@ -116,6 +116,8 @@ class UidScanScreen(ctk.CTkFrame):
             anchor="w",
         )
         self.lbl_status.pack(anchor="w", pady=(10, 0))
+        ctk.CTkButton(self.lbl_status.master, text="Xem trong kho",
+                      command=lambda: self.controller.open_library("Người dùng", getattr(self.current_bot, "_collection_run", getattr(self, "last_collection_run", "")))).pack(anchor="w", pady=4)
 
         # ================= CỘT PHẢI: BẢNG KẾT QUẢ QUÉT =================
         right_frame = TitledFrame(self.parent, title=" Tiến trình quét theo Group ")
@@ -205,6 +207,11 @@ class UidScanScreen(ctk.CTkFrame):
         """
         if not batch_data:
             return
+        from datetime import datetime
+        captured_at = datetime.now().astimezone().isoformat()
+        batch_data = [dict(row, group_id=getattr(self, "_collecting_group_id", ""),
+                           group_name=getattr(self, "_collecting_group_name", ""), collected_at=captured_at)
+                      for row in batch_data]
 
         # 1. Ghép đường dẫn file với thư mục (mặc định: data/<uid>/raw)
         folder_path = folder_path or self._raw_dir
@@ -221,6 +228,9 @@ class UidScanScreen(ctk.CTkFrame):
         with open(full_path, "a", encoding="utf-8") as f:
             for item in batch_data:
                 f.write(json.dumps(item, ensure_ascii=False) + "\n")
+        from services.collection_store import store_batch
+        if self.current_bot:
+            store_batch(self.current_bot, "members", batch_data, os.path.splitext(os.path.basename(file_name))[0].removeprefix("output_"))
 
     def start_uid_scan(self):
         # 1. Lấy và kiểm tra tài khoản đăng nhập
@@ -304,6 +314,8 @@ class UidScanScreen(ctk.CTkFrame):
 
                 group_id = group.get("id")
                 group_name = group.get("name", group_id)
+                self._collecting_group_id = str(group_id)
+                self._collecting_group_name = group_name
 
                 self.after(0, lambda name=group_name, i=idx:
                     self.set_status(f"[{i}/{total_groups}] Đang quét nhóm: {name}...", color="orange")
@@ -332,6 +344,8 @@ class UidScanScreen(ctk.CTkFrame):
             is_stopped = self.stop_event.is_set()
             title = "Đã dừng" if is_stopped else "Hoàn tất"
             msg = f"{'Đã dừng tiến trình quét' if is_stopped else f'Đã quét xong {total_groups} groups'}!\nTổng cộng thu thập được {total_found:,} UIDs."
+            totals = getattr(bot_obj, "collection_totals", {})
+            msg += f"\nKho: {totals.get('new', 0)} mới · {totals.get('duplicate', 0)} đã có."
             show_box = messagebox.showwarning if is_stopped else messagebox.showinfo
 
             self.after(0, lambda: show_box(title, msg))
@@ -349,6 +363,7 @@ class UidScanScreen(ctk.CTkFrame):
                     pass
                 bot_obj = None
 
+            self.last_collection_run = getattr(self.current_bot, "_collection_run", "")
             self.current_bot = None
 
             # Cập nhật UI kết thúc

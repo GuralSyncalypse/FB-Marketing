@@ -2,6 +2,9 @@
 
 import json
 import sqlite3
+import time
+import re
+from datetime import datetime
 from pathlib import Path
 
 
@@ -9,7 +12,8 @@ class DataLibrary:
     def __init__(self, root):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.root / "library.sqlite3")
+        self.db = sqlite3.connect(self.root / "library.sqlite3", timeout=30)
+        self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS runs (
                 path TEXT PRIMARY KEY, stamp INTEGER, size INTEGER
@@ -24,6 +28,23 @@ class DataLibrary:
                 kind TEXT, ident TEXT, scope TEXT, title TEXT,
                 PRIMARY KEY(kind,ident,scope)
             );
+            CREATE TABLE IF NOT EXISTS uid_sources (
+                uid TEXT, path TEXT, kind TEXT, source TEXT, detail TEXT, stamp INTEGER,
+                PRIMARY KEY(uid,path,kind,source,detail)
+            );
+            CREATE INDEX IF NOT EXISTS uid_source_lookup ON uid_sources(uid,source);
+            CREATE TABLE IF NOT EXISTS uid_labels(uid TEXT,label TEXT,PRIMARY KEY(uid,label));
+            CREATE TABLE IF NOT EXISTS uid_profiles(uid TEXT PRIMARY KEY,payload TEXT);
+            CREATE TABLE IF NOT EXISTS group_names(id TEXT PRIMARY KEY,name TEXT);
+            CREATE TABLE IF NOT EXISTS collection_clock(path TEXT PRIMARY KEY,estimated INTEGER);
+            CREATE TABLE IF NOT EXISTS recipient_lists(name TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS recipient_members(name TEXT,uid TEXT,PRIMARY KEY(name,uid));
+            CREATE TABLE IF NOT EXISTS contact_blocks(uid TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS sms_history(
+                id INTEGER PRIMARY KEY, uid TEXT, campaign TEXT, account TEXT,
+                status TEXT, detail TEXT, stamp INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS sms_uid ON sms_history(uid,campaign,status);
             CREATE VIEW IF NOT EXISTS visible_runs AS SELECT * FROM runs r WHERE NOT EXISTS
                 (SELECT 1 FROM trash t WHERE t.kind='Lần thu thập' AND t.ident=r.path);
             CREATE VIEW IF NOT EXISTS visible_entries AS SELECT e.* FROM entries e
@@ -45,11 +66,14 @@ class DataLibrary:
                 try:
                     stat = path.stat()
                     version = (stat.st_mtime_ns, stat.st_size)
-                    if self.db.execute("SELECT stamp,size FROM runs WHERE path=?", (key,)).fetchone() == version:
+                    if (self.db.execute("SELECT stamp,size FROM runs WHERE path=?", (key,)).fetchone() == version
+                            and self.db.execute("SELECT 1 FROM collection_clock WHERE path=?", (key,)).fetchone()
+                            and (kind == "posts" or self.db.execute("SELECT 1 FROM uid_sources WHERE path=? LIMIT 1", (key,)).fetchone())):
                         continue
                     with self.db, path.open(encoding="utf-8-sig") as stream:
                         self.db.execute("DELETE FROM entries WHERE path=?", (key,))
                         self.db.execute("DELETE FROM run_status WHERE path=?", (key,))
+                        payload = {}
                         if kind == "members":
                             rows = (json.loads(line) for line in stream if line.strip())
                         else:
@@ -60,12 +84,163 @@ class DataLibrary:
                                      "complete": "Hoàn tất"}.get(payload.get("scan_status"))
                             if label:
                                 self.db.execute("INSERT INTO run_status VALUES (?,?)", (key, label))
+                        rows = list(rows)
                         self.db.executemany("INSERT OR REPLACE INTO entries VALUES (?,?,?,?,?,?)",
                                             self._records(key, kind, rows, path.stem))
+                        stamp, estimated = self.collection_time(payload.get("exported_at"), path.name, stat.st_mtime_ns)
+                        if estimated and rows:
+                            estimated = not all(not self.collection_time(row.get('collected_at') or row.get('scraped_at'), '', stamp)[1] for row in rows)
+                        self.db.execute("DELETE FROM uid_sources WHERE path=?", (key,))
+                        self._sources(key, kind, rows, stamp)
+                        self.db.execute("INSERT OR REPLACE INTO collection_clock VALUES (?,?)", (key, int(estimated)))
                         self.db.execute("INSERT OR REPLACE INTO runs VALUES (?,?,?)", (key, *version))
                 except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
                     errors.append(f"{key}: {exc}")
         return errors
+
+    @staticmethod
+    def collection_time(value, filename, fallback):
+        if value:
+            try:
+                return int(datetime.fromisoformat(str(value).replace('Z', '+00:00')).timestamp() * 1e9), False
+            except ValueError:
+                pass
+        match = re.search(r'(\d{8}_\d{6})(?:\D|$)', filename)
+        if match:
+            try:
+                return int(datetime.strptime(match[1], '%Y%m%d_%H%M%S').timestamp() * 1e9), False
+            except ValueError:
+                pass
+        return fallback, True
+
+    def remember_groups(self, groups):
+        with self.db:
+            for group in groups:
+                ident, name = str(group.get('id') or '').strip(), str(group.get('name') or '').strip()
+                if ident and name and name != ident:
+                    self.db.execute("INSERT OR REPLACE INTO group_names VALUES (?,?)", (ident, name))
+
+    def group_options(self):
+        return self.db.execute("""SELECT s.source,coalesce(g.name,''),count(DISTINCT s.uid)
+            FROM uid_sources s JOIN visible_runs r ON r.path=s.path
+            LEFT JOIN group_names g ON g.id=s.source WHERE s.kind='members' AND s.source!=''
+            AND EXISTS(SELECT 1 FROM visible_entries e WHERE e.path=s.path AND e.ident=s.uid AND e.kind='Người dùng')
+            GROUP BY s.source ORDER BY coalesce(g.name,''),s.source""").fetchall()
+
+    def _sources(self, path, kind, rows, stamp):
+        for row in rows:
+            uid = str(row.get("author_id") or row.get("user_id") or row.get("id") or "")
+            if not uid or kind == "posts":
+                continue
+            source = str(row.get("post_id") or row.get("group_id") or Path(path).stem.removeprefix("output_"))
+            detail = str(row.get("content") or row.get("reaction_type") or "")
+            row_stamp, _ = self.collection_time(row.get("collected_at") or row.get("scraped_at"), "", stamp)
+            if kind == "members" and row.get("group_name"):
+                self.db.execute("INSERT OR REPLACE INTO group_names VALUES (?,?)", (source, row["group_name"]))
+            self.db.execute("INSERT OR REPLACE INTO uid_sources VALUES (?,?,?,?,?,?)",
+                            (uid, path, kind, source, detail, row_stamp))
+            profile = self.db.execute("SELECT payload FROM uid_profiles WHERE uid=?", (uid,)).fetchone()
+            profile = json.loads(profile[0]) if profile else {}
+            for key in ("name", "author_name", "user_name", "url", "profile_url", "avatar", "bio", "follower_count",
+                        "is_verified", "category", "contribution_score", "membership_id", "join_status_text",
+                        "added_by_id", "added_by_name", "friendship_status", "subscribe_status", "mutual_friends_count"):
+                if row.get(key) is not None and row.get(key) != "":
+                    profile[key] = row[key]
+            self.db.execute("INSERT OR REPLACE INTO uid_profiles VALUES (?,?)", (uid, json.dumps(profile, ensure_ascii=False)))
+
+    def ingest(self, kind, rows, run, source=""):
+        rows = [dict(row) for row in rows]
+        for row in rows:
+            if source:
+                row.setdefault("group_id" if kind == "members" else "post_id", source)
+        key = f"live/{kind}_{run}"
+        stamp = time.time_ns()
+        records = list(self._records(key, kind, rows, source or run))
+        primary_kind = {"posts": "Bài viết", "members": "Người dùng", "comments": "Bình luận", "reactions": "Reaction"}[kind]
+        primary = [r for r in records if r[1] == primary_kind]
+        ids = {(r[2], r[5] if kind == "reactions" else "") for r in primary}
+        query_ids = list({uid for uid, _ in ids})
+        before = set()
+        with self.db:
+            for offset in range(0, len(query_ids), 400):
+                chunk = query_ids[offset:offset + 400]
+                found = self.db.execute("SELECT DISTINCT ident,source FROM entries WHERE kind=? AND ident IN (" + ",".join("?" for _ in chunk) + ")", (primary_kind, *chunk))
+                before.update((uid, origin if kind == "reactions" else "") for uid, origin in found)
+            self.db.execute("INSERT OR REPLACE INTO runs VALUES (?,?,?)", (key, stamp, 0))
+            self.db.executemany("INSERT OR REPLACE INTO entries VALUES (?,?,?,?,?,?)", records)
+            self._sources(key, kind, rows, stamp)
+        return {"new": len(ids - before), "duplicate": len(ids & before), "total": len(ids)}
+
+    def set_label(self, uids, label):
+        if label.strip():
+            with self.db:
+                self.db.executemany("INSERT OR IGNORE INTO uid_labels VALUES (?,?)", ((uid, label.strip()) for uid in uids))
+
+    def set_list(self, uids, name, remove=False):
+        name = name.strip()
+        if not name:
+            return
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO recipient_lists VALUES (?)", (name,))
+            self.db.executemany("DELETE FROM recipient_members WHERE name=? AND uid=?" if remove else
+                                "INSERT OR IGNORE INTO recipient_members VALUES (?,?)", ((name, uid) for uid in uids))
+
+    def delete_list(self, name):
+        with self.db:
+            self.db.execute("DELETE FROM recipient_members WHERE name=?", (name,))
+            self.db.execute("DELETE FROM recipient_lists WHERE name=?", (name,))
+
+    def block(self, uids, blocked=True):
+        with self.db:
+            self.db.executemany("INSERT OR IGNORE INTO contact_blocks VALUES (?)" if blocked else
+                                "DELETE FROM contact_blocks WHERE uid=?", ((uid,) for uid in uids))
+
+    def contact_reason(self, uid, campaign=""):
+        if self.db.execute("SELECT 1 FROM contact_blocks WHERE uid=?", (uid,)).fetchone():
+            return "Không liên hệ"
+        if campaign and self.db.execute("SELECT 1 FROM sms_history WHERE uid=? AND campaign=? AND status IN ('sending','attempted','confirmed')",
+                                       (uid, campaign)).fetchone():
+            return "Đã xử lý trong chiến dịch"
+        return ""
+
+    def sms_record(self, uid, campaign, account, status, detail=""):
+        with self.db:
+            cursor = self.db.execute("INSERT INTO sms_history(uid,campaign,account,status,detail,stamp) VALUES (?,?,?,?,?,?)",
+                                    (uid, campaign, account, status, detail, time.time_ns()))
+        return cursor.lastrowid
+
+    def claim_sms(self, uid, campaign, account):
+        # Serialize eligibility check + reservation across concurrent workers.
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            reason = self.contact_reason(uid, campaign)
+            if reason:
+                self.db.rollback()
+                return None, reason
+            cursor = self.db.execute("INSERT INTO sms_history(uid,campaign,account,status,detail,stamp) VALUES (?,?,?,?,?,?)",
+                                    (uid, campaign, account, "sending", "", time.time_ns()))
+            self.db.commit()
+            return cursor.lastrowid, ""
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def sms_finish(self, ident, status, detail=""):
+        with self.db:
+            self.db.execute("UPDATE sms_history SET status=?,detail=? WHERE id=?", (status, detail, ident))
+
+    def uid_detail(self, uid):
+        sources = self.db.execute("SELECT DISTINCT kind,source,detail FROM uid_sources WHERE uid=? ORDER BY stamp DESC", (uid,)).fetchall()
+        labels = [r[0] for r in self.db.execute("SELECT label FROM uid_labels WHERE uid=?", (uid,))]
+        lists = [r[0] for r in self.db.execute("SELECT name FROM recipient_members WHERE uid=?", (uid,))]
+        history = self.db.execute("SELECT campaign,status,detail,datetime(stamp/1000000000,'unixepoch','localtime') FROM sms_history WHERE uid=? ORDER BY id DESC LIMIT 100", (uid,)).fetchall()
+        profile = self.db.execute("SELECT payload FROM uid_profiles WHERE uid=?", (uid,)).fetchone()
+        events = self.db.execute("""SELECT DISTINCT s.kind,s.source,coalesce(g.name,''),s.detail,
+            datetime(s.stamp/1000000000,'unixepoch','localtime'),coalesce(c.estimated,0)
+            FROM uid_sources s LEFT JOIN group_names g ON g.id=s.source
+            LEFT JOIN collection_clock c ON c.path=s.path WHERE s.uid=? ORDER BY s.stamp DESC""", (uid,)).fetchall()
+        return {"sources": sources, "labels": labels, "lists": lists, "history": history,
+                "blocked": bool(self.contact_reason(uid)), "profile": json.loads(profile[0]) if profile else {}, "source_events": events}
 
     @staticmethod
     def _records(path, kind, rows, stem):
@@ -79,7 +254,7 @@ class DataLibrary:
                 name = row.get("author_name") or row.get("user_name") or row.get("name") or ""
                 url = row.get("author_url") or row.get("profile_url") or row.get("url") or ""
                 if uid:
-                    yield path, "Người dùng", uid, name, url, post or stem
+                    yield path, "Người dùng", uid, name, url, post or str(row.get("group_id") or stem)
                 if kind == "comments" and row.get("comment_id"):
                     yield path, "Bình luận", str(row["comment_id"]), row.get("content") or "", row.get("permalink") or "", post
                 if kind == "reactions" and uid:
@@ -102,26 +277,76 @@ class DataLibrary:
             "SELECT DISTINCT path FROM entries WHERE kind=? AND ident=? AND (?!='Reaction' OR source=?) ORDER BY path",
             (kind, ident, kind, source))]
 
-    def rows(self, kind, search="", run="", source=""):
+    def unique_uid_sources(self):
+        return [row[0] for row in self.db.execute("""
+            SELECT DISTINCT s.source FROM uid_sources s
+            JOIN visible_runs r ON r.path=s.path
+            WHERE trim(s.source)!='' AND EXISTS (
+                SELECT 1 FROM visible_entries e
+                WHERE e.path=s.path AND e.kind='Người dùng' AND e.ident=s.uid
+            ) ORDER BY s.source COLLATE NOCASE, s.source
+        """)]
+
+    def rows(self, kind, search="", run="", source="", limit=None, offset=0, count=False, filters=None):
+        filters = filters or {}
+        def execute(query, params):
+            if count:
+                return self.db.execute("SELECT count(*) FROM (" + query + ")", params).fetchone()[0]
+            if limit is not None:
+                query += " LIMIT ? OFFSET ?"
+                params = (*params, max(1, int(limit)), max(0, int(offset)))
+            return self.db.execute(query, params).fetchall()
         if kind == "Thùng rác":
-            return self.db.execute("""SELECT ident,title,scope,kind FROM trash WHERE
+            return execute("""SELECT ident,title,scope,kind FROM trash WHERE
                 instr(lower(ident || ' ' || title || ' ' || kind),lower(?)) ORDER BY rowid DESC""",
-                (search,)).fetchall()
+                (search,))
         if kind == "Lần thu thập":
-            return self.db.execute("""SELECT path,datetime(stamp/1000000000,'unixepoch','localtime')
+            return execute("""SELECT path,datetime(stamp/1000000000,'unixepoch','localtime')
                 || coalesce((SELECT ' · ' || label FROM run_status WHERE path=runs.path),''),
                 '',(SELECT count(*) FROM visible_entries e WHERE e.path=runs.path AND e.kind=
                   CASE WHEN path LIKE '%/comments_%' THEN 'Bình luận'
                        WHEN path LIKE '%/posts_%' THEN 'Bài viết'
                        WHEN path LIKE '%/reactions_%' THEN 'Reaction' ELSE 'Người dùng' END)
-                FROM visible_runs runs WHERE instr(lower(path),lower(?)) ORDER BY stamp DESC""", (search,)).fetchall()
-        return self.db.execute("""
+                FROM visible_runs runs WHERE instr(lower(path),lower(?)) ORDER BY stamp DESC,path""", (search,))
+        extra = ""
+        params = [kind, run, run, source, source, search]
+        if kind == "Người dùng":
+            for name, table, column in [("label", "uid_labels", "label"), ("list", "recipient_members", "name")]:
+                if filters.get(name):
+                    extra += f" AND EXISTS (SELECT 1 FROM {table} f WHERE f.uid=e.ident AND f.{column}=?)"
+                    params.append(filters[name])
+            source_clauses = []
+            for name, expression in [("origin", "s.kind=?"), ("reaction", "s.kind='reactions' AND replace(replace(upper(s.detail),'ANGER','ANGRY'),'SUPPORT','CARE')=?"), ("source", "s.source=?"),
+                                     ("since", "date(s.stamp/1000000000,'unixepoch','localtime')>=?"),
+                                     ("until", "date(s.stamp/1000000000,'unixepoch','localtime')<=?")]:
+                if filters.get(name):
+                    source_clauses.append(expression)
+                    params.append(filters[name])
+            if source_clauses:
+                extra += " AND EXISTS (SELECT 1 FROM uid_sources s JOIN visible_runs vr ON vr.path=s.path WHERE s.uid=e.ident AND " + " AND ".join(source_clauses) + ")"
+            if filters.get("contact") == "blocked":
+                extra += " AND EXISTS (SELECT 1 FROM contact_blocks b WHERE b.uid=e.ident)"
+            elif filters.get("contact") == "available":
+                extra += " AND NOT EXISTS (SELECT 1 FROM contact_blocks b WHERE b.uid=e.ident)"
+            elif filters.get("contact") == "contacted":
+                extra += " AND EXISTS (SELECT 1 FROM sms_history h WHERE h.uid=e.ident AND h.status IN ('attempted','confirmed'))"
+            elif filters.get("contact") == "new":
+                extra += " AND NOT EXISTS (SELECT 1 FROM sms_history h WHERE h.uid=e.ident AND h.status IN ('sending','attempted','confirmed'))"
+        return execute("""
             WITH filtered AS (
                 SELECT e.*, row_number() OVER (
                     PARTITION BY kind,ident,CASE WHEN kind='Reaction' THEN source ELSE '' END
-                    ORDER BY stamp DESC,e.path DESC) AS position
+                    ORDER BY CASE WHEN kind='Người dùng' AND title='' THEN 1 ELSE 0 END, stamp DESC,e.path DESC) AS position
                 FROM visible_entries e JOIN runs USING(path)
                 WHERE kind=? AND (?='' OR path=?) AND (?='' OR source=?)
                   AND instr(lower(ident || ' ' || title || ' ' || source),lower(?))
-            ) SELECT ident,title,url,source FROM filtered WHERE position=1 ORDER BY title,ident
-        """, (kind, run, run, source, source, search)).fetchall()
+        """ + extra + """
+            ) SELECT ident,title,url,CASE WHEN kind='Người dùng' THEN coalesce(
+                (SELECT group_concat(DISTINCT CASE WHEN s.kind='members' THEN coalesce(g.name,'Nhóm chưa có tên · ' || s.source)
+                    ELSE CASE WHEN s.kind='comments' THEN 'Bình luận · ' ELSE 'Reaction · ' END ||
+                    strftime('%d/%m/%Y',s.stamp/1000000000,'unixepoch','localtime') ||
+                    CASE WHEN c.estimated=1 THEN ' (ước tính)' ELSE '' END END)
+                 FROM uid_sources s LEFT JOIN group_names g ON g.id=s.source
+                 LEFT JOIN collection_clock c ON c.path=s.path WHERE s.uid=filtered.ident), source)
+                ELSE source END AS source FROM filtered WHERE position=1 ORDER BY title,ident,source
+        """, tuple(params))

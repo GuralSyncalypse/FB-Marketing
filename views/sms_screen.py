@@ -204,6 +204,9 @@ class SmsScreen(ctk.CTkFrame):
 		self.progress = ctk.CTkProgressBar(footer_frame, mode="determinate")
 		self.progress.set(0)
 		self.progress.pack(fill="x", pady=(0, 8))
+		self.ent_campaign = ctk.CTkEntry(footer_frame, placeholder_text="Tên chiến dịch (dùng lại tên để tránh gửi trùng)")
+		self.ent_campaign.insert(0, "SMS-" + time.strftime("%Y%m%d-%H%M%S"))
+		self.ent_campaign.pack(fill="x", pady=4)
 
 		self.btn_start = ctk.CTkButton(
 			footer_frame, text="Chạy tiến trình", command=self.start_screen_2
@@ -419,6 +422,7 @@ class SmsScreen(ctk.CTkFrame):
 			return
 
 		settings = {
+			"campaign": self.ent_campaign.get().strip(),
 			"use_ai": self.var_use_ai.get(),
 			"ai_note": self.ent_ai_note.get().strip(),
 			"api_key": self.ent_api_key.get().strip(),
@@ -432,6 +436,10 @@ class SmsScreen(ctk.CTkFrame):
 			"user_agent": self.controller.get_user_agent(),
 		}
 		users = list(self.user_list)
+		if not settings["campaign"]:
+			messagebox.showerror("Chiến dịch", "Hãy nhập tên chiến dịch để lưu lịch sử và chống gửi trùng.")
+			return
+		users = list({str(u["user_id"]): u for u in users}.values())
 		self.stop_event.clear()
 		self.btn_stop.configure(state="normal")
 		self.lbl_status.configure(text="Đang khởi tạo Chrome…")
@@ -457,10 +465,27 @@ class SmsScreen(ctk.CTkFrame):
 		)
 
 		obj = None
+		library = None
 		try:
+			from services.data_library import DataLibrary
+			library = DataLibrary(os.path.join(bot.APP_DIR, "data"))
+			eligible = []
+			for recipient in users:
+				uid = str(recipient["user_id"])
+				reason = library.contact_reason(uid, settings["campaign"])
+				if reason:
+					library.sms_record(uid, settings["campaign"], user, "skipped", reason)
+				else:
+					eligible.append(recipient)
+			preview = f"{len(users)} đã chọn · {len(eligible)} đủ điều kiện · {len(users) - len(eligible)} bị loại"
+			self.after(0, lambda text=preview: self.lbl_status.configure(text=text))
+			users = eligible
+			if not users:
+				self.after(0, lambda text=preview: messagebox.showinfo("Người nhận", text))
+				return
 			# Chat needs image previews; scan mode blocks image loading in Chrome.
 			obj = bot.FacebookBot(
-				self.controller.is_demo_mode, browser_mode="analysis"
+				self.controller.is_demo_mode, browser_mode="analysis", stop_event=self.stop_event
 			)
 			self.current_bot = obj
 			obj.user_agent = settings["user_agent"]
@@ -516,6 +541,10 @@ class SmsScreen(ctk.CTkFrame):
 
 				if not target_uid:
 					continue
+				reason = library.contact_reason(target_uid, settings["campaign"])
+				if reason:
+					library.sms_record(target_uid, settings["campaign"], user, "skipped", reason)
+					continue
 
 				# Mặc định sử dụng nội dung gốc
 				msg_to_send = content
@@ -530,13 +559,18 @@ class SmsScreen(ctk.CTkFrame):
 				if self.stop_event.is_set():
 					break
 				self.after(0, lambda i=idx + 1: self.lbl_status.configure(text=f"Đang gửi {i}/{total_users}"))
+				history_id, reason = library.claim_sms(target_uid, settings["campaign"], user)
+				if history_id is None:
+					continue
 				success = obj.send_message_via_uid(
 					target_uid,
 					msg_to_send,
 					image_paths=valid_image_paths,
 					typing_delay_range=(settings["typing_min"], settings["typing_max"]),
 				)
-				if success:
+				status = getattr(obj, "last_message_status", "attempted" if success else "failed")
+				library.sms_finish(history_id, status, getattr(obj, "last_message_error", ""))
+				if success and status in {"attempted", "confirmed"}:
 					success_count += 1
 
 				# Cập nhật thanh Progressbar trên giao diện (CTkProgressBar dùng thang 0..1)
@@ -551,7 +585,7 @@ class SmsScreen(ctk.CTkFrame):
 				0,
 				lambda: messagebox.showinfo(
 					"Thông báo",
-					f"{'Đã dừng' if self.stop_event.is_set() else 'Hoàn thành'}\nThành công: [{success_count}/{total_users}]",
+					f"{'Đã dừng' if self.stop_event.is_set() else 'Hoàn thành'}\nĐã thao tác gửi: {success_count}/{total_users}\nXem lịch sử và lượt bỏ qua trong Kho dữ liệu.",
 				),
 			)
 
@@ -563,6 +597,8 @@ class SmsScreen(ctk.CTkFrame):
 				),
 			)
 		finally:
+			if library:
+				library.db.close()
 			if obj:
 				try:
 					obj.close()

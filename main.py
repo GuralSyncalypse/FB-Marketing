@@ -21,6 +21,8 @@ from views.post_scan_screen import PostScanScreen
 from views.reaction_scan_screen import ReactionScanScreen
 from views.sms_screen import SmsScreen
 from views.uid_scan_screen import UidScanScreen
+from views.group_sync import GroupSyncMixin
+from views.groups_window import GroupsWindow
 
 
 BASE_DIR = bot.APP_DIR
@@ -28,7 +30,7 @@ GROUPS_FILE = os.path.join(BASE_DIR, "groups_saved.json")
 
 
 # ================= CLASS GIAO DIỆN CHÍNH (APP) =================
-class App(ctk.CTk):
+class App(GroupSyncMixin, ctk.CTk):
 
   def __init__(self):
     super().__init__()
@@ -47,6 +49,8 @@ class App(ctk.CTk):
     # --- Biến cấu hình chung ---
     config = load_config(BASE_DIR)
     self.is_demo_mode = bool(config.get("demo_mode", False))
+    self.auto_update_groups = bool(config.get("auto_update_groups", True))
+    self.init_group_sync()
     self.profile_mode = config.get("profile_mode", "persistent")
     self.profile_manager = ProfileManager(BASE_DIR)
     self.empty_uid = "Chờ tín hiệu từ Extension..."
@@ -152,14 +156,18 @@ class App(ctk.CTk):
       data[str(self.uid)] = {"groups": self.groups_data}
 
       # 3. Ghi lại file
-      with open(file_path, "w", encoding="utf-8") as f:
+      temporary = file_path + ".tmp"
+      with open(temporary, "w", encoding="utf-8") as f:
           json.dump(data, f, ensure_ascii=False, indent=4)
+      os.replace(temporary, file_path)
       return True
 
   def __on_close(self):
     if getattr(self, "_closing", False):
       return
     self._closing = True
+    self._group_stop.set()
+    self._group_pending_uid = ""
     if hasattr(self, "library_screen"):
       self.library_screen.library.db.close()
     print("Đang dừng tác vụ và lưu trạng thái ứng dụng...")
@@ -229,9 +237,15 @@ class App(ctk.CTk):
     """Mở cửa sổ Popup Cài đặt hệ thống"""
     settings_win = ctk.CTkToplevel(self)
     settings_win.title("Cài đặt hệ thống")
-    settings_win.geometry("440x420")
+    settings_win.geometry("520x570")
     settings_win.resizable(False, False)
     settings_win.grab_set()  # Khóa tương tác với màn hình chính khi popup đang mở
+    ua_frame = ctk.CTkFrame(settings_win, fg_color="transparent")
+    ua_frame.pack(fill="x", padx=18, pady=(10, 0))
+    ctk.CTkLabel(ua_frame, text="User Agent", anchor="w").pack(fill="x")
+    settings_ua = ctk.CTkEntry(ua_frame)
+    settings_ua.insert(0, self.get_user_agent())
+    settings_ua.pack(fill="x")
 
     # Tiêu đề Popup
     ctk.CTkLabel(
@@ -252,6 +266,11 @@ class App(ctk.CTk):
         variable=chk_demo_var,
     )
     chk_demo.pack(anchor="w", pady=(0, 12))
+    auto_groups_var = tk.BooleanVar(value=self.auto_update_groups)
+    ctk.CTkCheckBox(form_frame, text="Tự cập nhật nhóm khi nhận UID đã có dữ liệu",
+                   variable=auto_groups_var).pack(anchor="w", pady=(0, 8))
+    ctk.CTkLabel(form_frame, text="Tài khoản chưa có nhóm luôn được quét lần đầu.",
+                 text_color="#aaaaaa").pack(anchor="w", pady=(0, 8))
 
     # --- CHẾ ĐỘ PROFILE ---
     ctk.CTkLabel(
@@ -286,7 +305,11 @@ class App(ctk.CTk):
 
     # Hàm xử lý khi bấm nút Lưu
     def save_settings():
+        self.ent_ua.delete(0, tk.END)
+        self.ent_ua.insert(0, settings_ua.get().strip())
+        self.user_agent = settings_ua.get().strip()
         self.is_demo_mode = chk_demo_var.get()
+        self.auto_update_groups = auto_groups_var.get()
         self.profile_mode = mode_var.get()
 
         try:
@@ -294,6 +317,7 @@ class App(ctk.CTk):
                 BASE_DIR,
                 profile_mode=self.profile_mode,
                 demo_mode=self.is_demo_mode,
+                auto_update_groups=self.auto_update_groups,
             )
         except Exception as e:
             messagebox.showerror("Lỗi", f"Không lưu được cấu hình: {e}")
@@ -349,11 +373,9 @@ class App(ctk.CTk):
 
   def __build_shared_panel(self):
     """Xây dựng khu vực cấu hình thông tin tài khoản dùng chung phía trên (Đã thu gọn)"""
-    top_shared_frame = TitledFrame(
-        self, title=" Thông tin tài khoản hiện tại "
-    )
+    top_shared_frame = ctk.CTkFrame(self)
     top_shared_frame.pack(side="top", fill="x", padx=10, pady=5)
-    body = top_shared_frame.body
+    body = top_shared_frame
 
     # Định hình layout sử dụng grid để kiểm soát khoảng cách tốt hơn thay vì pack hỗn hợp
     body.columnconfigure(1, weight=1)
@@ -376,16 +398,12 @@ class App(ctk.CTk):
     self.ent_uid_shared.configure(state="disabled")
 
     # --- Cụm User Agent ---
-    ctk.CTkLabel(body, text="User Agent:").grid(
-        row=0, column=2, sticky="w", padx=(10, 6), pady=5
-    )
     self.ent_ua = ctk.CTkEntry(body)
-    self.ent_ua.grid(row=0, column=3, sticky="ew", pady=5)
 
     # HÀNG 2: QUẢN LÝ GROUPS (Rút gọn thành hiển thị số lượng)
     group_status_frame = ctk.CTkFrame(body, fg_color="transparent")
     group_status_frame.grid(
-        row=1, column=0, columnspan=4, sticky="ew", pady=(8, 0)
+        row=0, column=2, columnspan=2, sticky="e", padx=10, pady=5
     )
 
     # Biến lưu trữ số lượng group để cập nhật động lên giao diện
@@ -404,6 +422,14 @@ class App(ctk.CTk):
         command=self.open_groups_window,
     )
     btn_show_groups.pack(side="left")
+    self.group_sync_frame = ctk.CTkFrame(self, fg_color="transparent")
+    self.group_sync_status = tk.StringVar(value="")
+    ctk.CTkLabel(self.group_sync_frame, textvariable=self.group_sync_status, anchor="w",
+                 wraplength=700).pack(side="left", fill="x", expand=True)
+    self.group_sync_progress = ctk.CTkProgressBar(self.group_sync_frame, width=100, mode="indeterminate")
+    self.group_sync_progress.pack(side="left", padx=8)
+    self.group_stop_button = ctk.CTkButton(self.group_sync_frame, text="Dừng", width=60, command=self.stop_group_sync)
+    self.group_stop_button.pack(side="right")
 
   def get_selected_groups(self):
     """Trả về danh sách các object group đang được tích chọn"""
@@ -420,219 +446,12 @@ class App(ctk.CTk):
     self.lbl_group_count_var.set(f"Đã chọn: {selected_count}/{total_count} nhóm")
 
   def open_groups_window(self):
-    """Mở cửa sổ Popup quản lý và tích chọn danh sách nhóm"""
-    # ================= KHỞI TẠO CỬA SỔ POPUP =================
-    groups_win = ctk.CTkToplevel(self)
-    groups_win.title("Danh sách nhóm")
-    groups_win.geometry("580x520")
-    groups_win.grab_set()
-    groups_win.resizable(False, False)
-
-    # 1. TOOLBAR TẠO THAO TÁC CHÍNH (Top Bar)
-    toolbar = ctk.CTkFrame(groups_win, fg_color="transparent")
-    toolbar.pack(fill="x", padx=10, pady=(10, 5))
-
-    # 2. THANH TÌM KIẾM (Search Bar)
-    search_frame = ctk.CTkFrame(groups_win, fg_color="transparent")
-    search_frame.pack(fill="x", padx=10, pady=5)
-
-    # 3. NỘI DUNG BẢNG (Treeview Main)
-    main_content = ctk.CTkFrame(groups_win, fg_color="transparent")
-    main_content.pack(fill="both", expand=True, padx=10, pady=(5, 10))
-
-    # ================= XÂY DỰNG CONTROL =================
-    # --- Toolbar controls ---
-    btn_scan = ctk.CTkButton(toolbar, text="Quét", width=80, command=lambda: handle_scan())
-    btn_scan.pack(side="left", padx=(0, 10))
-
-    rad_var = tk.IntVar(value=-1)
-
-    rad_all = ctk.CTkRadioButton(
-        toolbar,
-        text="Chọn tất cả",
-        variable=rad_var,
-        value=1,
-        command=lambda: on_radio_changed(),
-    )
-    rad_all.pack(side="left", padx=5)
-
-    rad_none = ctk.CTkRadioButton(
-        toolbar,
-        text="Bỏ chọn tất cả",
-        variable=rad_var,
-        value=0,
-        command=lambda: on_radio_changed(),
-    )
-    rad_none.pack(side="left", padx=5)
-
-    btn_save = ctk.CTkButton(
-        toolbar, text="Xác nhận", width=90, command=lambda: save_and_close()
-    )
-    btn_save.pack(side="right")
-
-    # --- Search Bar controls ---
-    ctk.CTkLabel(search_frame, text="🔍 Tìm kiếm:").pack(
-        side="left", padx=(0, 5)
-    )
-    search_var = tk.StringVar()
-    ent_search = ctk.CTkEntry(search_frame, textvariable=search_var)
-    ent_search.pack(side="left", fill="x", expand=True, padx=(0, 5))
-
-    btn_clear_search = ctk.CTkButton(
-        search_frame,
-        text="✕",
-        width=40,
-        command=lambda: search_var.set(""),
-    )
-    btn_clear_search.pack(side="right")
-
-    # --- Treeview controls ---
-    tree_groups = ttk.Treeview(
-      main_content,
-      columns=("Select", "Name"),
-      show="headings",
-      selectmode="browse",  # Chuyển thành "browse" để bật Highlight dòng khi click
-    )
-
-    scrollbar = ctk.CTkScrollbar(
-        main_content, orientation="vertical", command=tree_groups.yview
-    )
-    tree_groups.configure(yscrollcommand=scrollbar.set)
-
-    tree_groups.heading("Select", text="Chọn")
-    tree_groups.heading("Name", text="Tên nhóm")
-
-    tree_groups.column("Select", width=60, anchor="center")
-    tree_groups.column("Name", width=440, anchor="w")
-
-    tree_groups.pack(side="left", fill="both", expand=True)
-    scrollbar.pack(side="right", fill="y")
-
-    # ================= LOGIC VÀ XỬ LÝ SỰ KIỆN =================
-    def refresh_tree(*args):
-        """Làm mới dữ liệu hiển thị trên Treeview theo từ khóa tìm kiếm"""
-        tree_groups.delete(*tree_groups.get_children())
-        query = search_var.get().strip().lower()
-
-        for idx, g in enumerate(self.groups_data):
-            name = g.get("name", "")
-            # Lọc theo từ khóa tìm kiếm
-            if query and query not in name.lower():
-                continue
-
-            # Chuẩn hóa biểu tượng Checkbox gọn gàng
-            status = "☑" if g.get("checked", False) else "☐"
-            # Lưu chỉ số thật (idx) vào iid để không bị lệch dữ liệu khi filter
-            tree_groups.insert(
-                "", "end", iid=str(idx), values=(status, name)
-            )
-
-        update_radio_selection_state()
-
-    def toggle_item(item_id):
-      if item_id:
-          idx = int(item_id)
-          # 1. Đảo trạng thái trong dữ liệu gốc
-          self.groups_data[idx]["checked"] = not self.groups_data[idx]["checked"]
-
-          # 2. Cập nhật trực tiếp giao diện dòng này (giữ nguyên trạng thái Highlight)
-          status = "☑" if self.groups_data[idx]["checked"] else "☐"
-          name = self.groups_data[idx].get("name", "")
-          tree_groups.item(item_id, values=(status, name))
-
-          # 3. Kích hoạt Highlight dòng vừa click
-          tree_groups.selection_set(item_id)
-
-          # 4. Cập nhật lại nút 'Chọn tất cả / Bỏ chọn'
-          update_radio_selection_state()
-
-    def on_tree_click(event):
-        """Click vào cột 'Chọn' để bật/tắt checkbox"""
-        item_id = tree_groups.identify_row(event.y)
-        column = tree_groups.identify_column(event.x)
-        if item_id and column == "#1":
-            toggle_item(item_id)
-
-    def on_tree_double_click(event):
-        """Double click vào bất kỳ dòng nào để bật/tắt checkbox"""
-        item_id = tree_groups.identify_row(event.y)
-        if item_id:
-            toggle_item(item_id)
-
-    def on_radio_changed():
-        """Chọn/Bỏ chọn tất cả các nhóm đang được lọc hiển thị"""
-        val = rad_var.get()
-        query = search_var.get().strip().lower()
-
-        for g in self.groups_data:
-            # Nếu đang search, chỉ tác động lên các nhóm khớp tìm kiếm
-            if not query or query in g.get("name", "").lower():
-                g["checked"] = val == 1
-
-        refresh_tree()
-
-    def update_radio_selection_state():
-        """Cập nhật trạng thái hiển thị của nút Chọn tất cả / Bỏ chọn"""
-        if not self.groups_data:
-            rad_var.set(-1)
-            return
-
-        all_checked = all(g.get("checked", False) for g in self.groups_data)
-        all_unchecked = all(
-            not g.get("checked", False) for g in self.groups_data
-        )
-
-        if all_checked:
-            rad_var.set(1)
-        elif all_unchecked:
-            rad_var.set(0)
-        else:
-            rad_var.set(-1)
-
-    def handle_scan():
-        if not self.has_uid:
-            messagebox.showwarning(
-                "Cảnh báo", "Vui lòng kết nối Extension để nhận UID trước khi quét!"
-            )
-            return
-
-        btn_scan.configure(state="disabled", text="Đang quét...")
-
-        def local_refresh():
-            if not groups_win.winfo_exists():
-                return
-            refresh_tree()
-            self.lbl_group_count_var.set(
-                f"Đã quét: {len(self.groups_data)} groups"
-            )
-            btn_scan.configure(state="normal", text="Quét")
-            messagebox.showinfo(
-                "Thành công",
-                f"Đã cập nhật {len(self.groups_data)} nhóm thành công!",
-            )
-
-        def reset_scan_button():
-            if groups_win.winfo_exists():
-                btn_scan.configure(state="normal", text="Quét")
-
-        self._trigger_ui_refresh = local_refresh
-        self._reset_group_scan_button = reset_scan_button
-        self.scan_groups()
-
-    def save_and_close():
-        self.screens["Quét UID"].refresh_groups_preview()
-        self.update_group_selection()
-        groups_win.destroy()
-
-    # Bắt sự kiện thay đổi trên ô tìm kiếm
-    search_var.trace_add("write", refresh_tree)
-
-    # Gán sự kiện tương tác chuột cho Treeview
-    tree_groups.bind("<ButtonRelease-1>", on_tree_click)
-    tree_groups.bind("<Double-1>", on_tree_double_click)
-
-    # Khởi chạy ban đầu
-    refresh_tree()
+    window = getattr(self, '_groups_window', None)
+    if window is not None and window.winfo_exists():
+      window.lift()
+      window.focus_set()
+      return
+    self._groups_window = GroupsWindow(self)
 
   def __build_navigation_tabs(self):
     """Xây dựng khu vực Notebook và nhúng các màn hình tính năng vào"""
@@ -686,6 +505,15 @@ class App(ctk.CTk):
       self.sections[section].set(label)
     self.on_tab_changed()
     return self.screens[label]
+
+  def open_library(self, kind="Người dùng", run=""):
+    self.notebook.set("Kho dữ liệu")
+    self.library_screen.kind.set(kind)
+    self.library_screen.refresh()
+    self.library_screen.clear()
+    if run:
+      prefix = {"Người dùng": "members", "Bài viết": "posts", "Bình luận": "comments", "Reaction": "reactions"}[kind]
+      self.library_screen.run = f"live/{prefix}_{run}"
 
   def on_tab_changed(self):
     """Làm mới preview khi chuyển sang tab Quét UID / Quét bài."""
@@ -748,6 +576,12 @@ class App(ctk.CTk):
       print(f"[Server] Bỏ qua payload có UID không hợp lệ: {uid!r}")
       return
 
+    if self.uid and self.uid != uid:
+        self.save_data()
+        self.group_sync_status.set("")
+        self.group_sync_frame.pack_forget()
+        if self._group_scan_running:
+            self._group_stop.set()
     self.uid = uid
     self.cookies = data.get("cookies", []) or []
     self.user_agent = data.get("user_agent", "") or ""
@@ -769,60 +603,9 @@ class App(ctk.CTk):
         self.save_to_profile_folder(self.uid, self.cookies)
 
     self.screens["Quét UID"].refresh_groups_preview()
-
-  def scan_groups(self):
-    uid = self.ent_uid_shared.get()
-
-    selenium_thread = threading.Thread(
-        target=self.run_scan_groups, args=(uid,), daemon=True
-    )
-    selenium_thread.start()
-
-  def run_scan_groups(self, user) -> None:
-    worker = None
-    try:
-        worker = bot.FacebookBot(visualize=self.is_demo_mode)
-        self._group_scan_bot = worker
-
-        success = worker.start_browser(
-            uid=user, user_agent=self.user_agent
-        )
-        if not success:
-          error_message = worker.get_start_error_message()
-          self.after(0, lambda msg=error_message: messagebox.showerror("Lỗi", msg))
-          return
-
-        results = worker.scrape_joined_groups()
-
-        # 1. Chuyển đổi dữ liệu bằng List Comprehension
-        self.groups_data = [
-            {
-                "id": g.get("group_id", ""),
-                "name": g.get("group_name", ""),
-                "checked": False,
-            }
-            for g in (results or [])
-        ]
-
-        # 2. Tái sử dụng hàm lưu file JSON đã viết trước đó
-        self.save_data()
-        print("Hoàn thành cào dữ liệu ngầm và lưu JSON thành công!")
-
-        # 3. Cập nhật lại giao diện ở main thread
-        if callable(getattr(self, "_trigger_ui_refresh", None)):
-            self.after(0, self._trigger_ui_refresh)
-
-    except Exception as e:
-        msg = f"Có lỗi xảy ra: {e}"
-        self.after(0, lambda: messagebox.showerror("Lỗi Tiến Trình", msg))
-
-    finally:
-        if worker:
-            worker.close()
-        self._group_scan_bot = None
-        reset_scan_button = getattr(self, "_reset_group_scan_button", None)
-        if callable(reset_scan_button):
-            self.after(0, reset_scan_button)
+    self.screens["Quét bài"].refresh_groups_preview()
+    self._refresh_groups_window()
+    self.auto_refresh_groups()
 
 
 if __name__ == "__main__":

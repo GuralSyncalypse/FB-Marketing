@@ -189,6 +189,8 @@ class PostScanScreen(ctk.CTkFrame):
             anchor="w",
         )
         self.lbl_status.pack(anchor="w", pady=(10, 0))
+        ctk.CTkButton(self.lbl_status.master, text="Xem trong kho",
+                      command=lambda: self.controller.open_library("Bài viết", getattr(self.current_bot, "_collection_run", getattr(self, "last_collection_run", "")))).pack(anchor="w", pady=4)
 
         table_frame = ctk.CTkFrame(right_frame.body, fg_color="transparent")
         table_frame.pack(fill="both", expand=True)
@@ -229,8 +231,7 @@ class PostScanScreen(ctk.CTkFrame):
         ctk.CTkLabel(
             result_footer,
             text=(
-                "Kết quả lưu JSON trong data/<uid>/raw; "
-                "Excel/CSV trong data/<uid>/exports."
+                "Kết quả tự lưu vào Kho dữ liệu. Xuất CSV/Excel tại kho."
             ),
             text_color=TEXT_MUTED,
             font=ctk.CTkFont(size=11, slant="italic"),
@@ -413,19 +414,9 @@ class PostScanScreen(ctk.CTkFrame):
             status = result.get("status", "completed")
             post_count = result.get("post_count", 0)
 
-            output_parts = []
-            xlsx_path = result.get("xlsx_path")
-            csv_path = result.get("csv_path")
-            file_path = result.get("file_path")
-            if xlsx_path:
-                output_parts.append(f"Excel: {xlsx_path}")
-            if csv_path:
-                output_parts.append(f"CSV: {csv_path}")
-            if file_path:
-                output_parts.append(f"JSON: {file_path}")
-            output_text = (
-                "\n" + "\n".join(output_parts) if output_parts else ""
-            )
+            totals = getattr(worker, "collection_totals", {})
+            output_text = f" · Kho: {totals.get('new', 0)} mới, {totals.get('duplicate', 0)} đã có."
+
 
             if status == "completed":
                 message = (
@@ -478,6 +469,7 @@ class PostScanScreen(ctk.CTkFrame):
                     worker.close()
                 except Exception:
                     pass
+            self.last_collection_run = getattr(self.current_bot, "_collection_run", "")
             self.current_bot = None
             self.after(0, self.action_bar.mark_idle)
 

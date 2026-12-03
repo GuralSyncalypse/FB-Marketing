@@ -51,6 +51,7 @@ class ReactionScanScreen(ctk.CTkFrame):
         self.stop_event = threading.Event()
         self.current_bot = None
         self.reactions = []
+        self._render_source = None
 
         apply_theme()
         self._build_ui()
@@ -159,8 +160,7 @@ class ReactionScanScreen(ctk.CTkFrame):
         ctk.CTkLabel(
             output_box.body,
             text=(
-                "Kết quả được lưu JSON trong data/<uid>/raw; Excel và CSV "
-                "trong data/<uid>/exports."
+                "Kết quả tự lưu vào Kho dữ liệu. Xuất CSV/Excel tại kho."
             ),
             text_color=TEXT_MUTED,
             font=ctk.CTkFont(size=11, slant="italic"),
@@ -194,6 +194,8 @@ class ReactionScanScreen(ctk.CTkFrame):
             anchor="w",
         )
         self.lbl_status.pack(anchor="w", pady=(10, 0))
+        ctk.CTkButton(self.lbl_status.master, text="Xem trong kho",
+                      command=lambda: self.controller.open_library("Reaction", getattr(self.current_bot, "_collection_run", getattr(self, "last_collection_run", "")))).pack(anchor="w", pady=4)
 
         right_frame = TitledFrame(
             self.parent, title=" Kết quả reaction "
@@ -301,6 +303,9 @@ class ReactionScanScreen(ctk.CTkFrame):
             f"page_delay={config['page_delay_seconds']}s"
         )
         self.stop_event.clear()
+        self._render_source = None
+        from services.performance import LatestProgress
+        self.scan_progress = LatestProgress(self.lbl_status)
         self.reactions = []
         self.tree_results.delete(*self.tree_results.get_children())
         self.btn_start.configure(state="disabled", text="Đang mở Facebook...")
@@ -333,9 +338,7 @@ class ReactionScanScreen(ctk.CTkFrame):
                 browser_mode="analysis",
             )
             self.current_bot = worker
-            worker.scan_progress = lambda message: self.after(
-                0, lambda text=message: self.lbl_status.configure(text=text)
-            )
+            worker.scan_progress = self.scan_progress
             if not worker.start_browser(
                 user_id,
                 user_agent=self.controller.get_user_agent(),
@@ -369,7 +372,7 @@ class ReactionScanScreen(ctk.CTkFrame):
                 reaction_type=config["reaction_type"],
                 page_delay_seconds=config["page_delay_seconds"],
                 save=True,
-                export=True,
+                export=False,
             )
             reactions = result.get("reactions") or []
             self.reactions = reactions
@@ -381,18 +384,9 @@ class ReactionScanScreen(ctk.CTkFrame):
                 0, lambda items=reactions: self._render_results(items)
             )
 
-            output_parts = []
-            json_path = result.get("json_path")
-            export_paths = result.get("export_paths") or {}
-            if json_path:
-                output_parts.append(f"JSON: {json_path}")
-            if export_paths.get("csv"):
-                output_parts.append(f"CSV: {export_paths['csv']}")
-            if export_paths.get("xlsx"):
-                output_parts.append(f"Excel: {export_paths['xlsx']}")
-            output_text = (
-                "\n" + "\n".join(output_parts) if output_parts else ""
-            )
+            totals = getattr(worker, "collection_totals", {})
+            output_text = f" · Kho: {totals.get('new', 0)} mới, {totals.get('duplicate', 0)} đã có."
+
 
             if self.stop_event.is_set():
                 message = (
@@ -429,12 +423,14 @@ class ReactionScanScreen(ctk.CTkFrame):
                 ),
             )
         finally:
+            self.scan_progress.close()
             if worker:
                 try:
                     worker.close()
                 except Exception:
                     pass
             print("[ReactionScan] Đã đóng browser và kết thúc tác vụ.")
+            self.last_collection_run = getattr(self.current_bot, "_collection_run", "")
             self.current_bot = None
             self.after(
                 0,
@@ -444,9 +440,15 @@ class ReactionScanScreen(ctk.CTkFrame):
             )
             self.after(0, lambda: self.btn_stop.configure(state="disabled"))
 
-    def _render_results(self, reactions):
-        self.tree_results.delete(*self.tree_results.get_children())
-        for index, reaction in enumerate(reactions):
+    def _render_results(self, reactions, start=0):
+        import time
+        started = time.perf_counter()
+        if start == 0:
+            self._render_source = reactions
+            self.tree_results.delete(*self.tree_results.get_children())
+        if self._render_source is not reactions:
+            return
+        for index, reaction in enumerate(reactions[start:start + 100], start):
             reaction_type = str(reaction.get("reaction_type") or "")
             self.tree_results.insert(
                 "",
@@ -463,6 +465,10 @@ class ReactionScanScreen(ctk.CTkFrame):
                     reaction.get("profile_url") or "",
                 ),
             )
+
+        if start + 100 < len(reactions):
+            self.after(10, lambda: self._render_results(reactions, start + 100))
+        print(f"[Perf] reactions render_rows={len(reactions[start:start + 100])} render_ms={(time.perf_counter() - started) * 1000:.1f}")
 
     def _open_selected_link(self, _event=None):
         selection = self.tree_results.selection()

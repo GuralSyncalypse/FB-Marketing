@@ -15,17 +15,17 @@ def image_png_base64(path):
     return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
-def paste_chat_images(driver, editor, paths):
+def paste_chat_images(driver, editor, paths, prepared=None):
     stage = {"name": "đọc ảnh"}
     try:
-        _paste_chat_images(driver, editor, paths, stage)
+        _paste_chat_images(driver, editor, paths, stage, prepared)
     except Exception as error:
         raise RuntimeError(f"Bước {stage['name']}: {type(error).__name__}: {error}") from error
 
 
-def _paste_chat_images(driver, editor, paths, stage):
+def _paste_chat_images(driver, editor, paths, stage, prepared=None):
     # Validate all files before changing the composer or clipboard.
-    images = [image_png_base64(path) for path in paths]
+    images = prepared if prepared is not None else [image_png_base64(path) for path in paths]
     if not images:
         return
     stage["name"] = "cấp quyền clipboard"

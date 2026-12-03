@@ -261,7 +261,11 @@ class CommentMixin:
             if self.is_stopped():
                 return None
             try:
-                return parse(fetch())
+                response = fetch()
+                started = time.perf_counter()
+                parsed = parse(response)
+                print(f"[Perf] {label} parse_ms={(time.perf_counter() - started) * 1000:.1f}")
+                return parsed
             except (CommentParseError, TimeoutException) as error:
                 detail = f"{label}, cursor={_short(cursor)}: {error}"
                 print(f"[Comments] Lần {attempt}/3: {detail}")
@@ -376,6 +380,7 @@ class CommentMixin:
         )
         replies = []
         seen = set()
+        cursors = set()
         cursor = None
         page_number = 0
         while True:
@@ -383,6 +388,11 @@ class CommentMixin:
                 print("[Comments] Đã yêu cầu dừng khi đang lấy reply.")
                 break
             page_number += 1
+            if cursor in cursors:
+                self._comment_page_errors = getattr(self, "_comment_page_errors", [])
+                self._comment_page_errors.append(f"Reply {parent_comment_id}: cursor lặp")
+                break
+            cursors.add(cursor)
             print(
                 f"[Comments] Reply page #{page_number} cho {parent_comment_id}: "
                 f"cursor={_short(cursor)}"
@@ -409,9 +419,14 @@ class CommentMixin:
                         f"[Comments] Đạt giới hạn {max_replies} reply "
                         f"cho {parent_comment_id}."
                     )
-                    return replies
+                    break
 
             page_info = page["page_info"]
+            from services.performance import journal_page
+            journal_page(self, "replies", f"{post_id}:{parent_comment_id}", page_number,
+                         replies[-added:] if added else [], page_info.get("end_cursor"))
+            if max_replies and len(replies) >= max_replies:
+                break
             cursor = page_info.get("end_cursor")
             self._report_scan_progress(f"Đang lấy trả lời · {len(replies)} trả lời")
             print(
@@ -444,6 +459,7 @@ class CommentMixin:
         ngay sau cha đó.
         """
         top_level = []
+        cursors = set()
         self._comment_page_errors = []
         self._verified_comment_post_id = None
         self._comment_source_read = False
@@ -484,6 +500,10 @@ class CommentMixin:
             if self.is_stopped():
                 print("[Comments] Đã yêu cầu dừng khi đang lấy comment.")
                 break
+            if cursor in cursors:
+                self._comment_page_errors.append("Bình luận: cursor lặp")
+                break
+            cursors.add(cursor)
             page_number += 1
             print(
                 f"[Comments] Comment page #{page_number}: cursor={_short(cursor)}"
@@ -519,6 +539,9 @@ class CommentMixin:
                 f"next={page_info.get('has_next_page')}, "
                 f"next_cursor={_short(cursor)}"
             )
+            from services.performance import journal_page
+            journal_page(self, "comments", post_id, page_number,
+                         top_level[-added:] if added else [], cursor)
             self._report_scan_progress(f"Trang {page_number} · {len(top_level)} bình luận gốc")
 
             if max_comments and len(top_level) >= max_comments:
@@ -659,7 +682,7 @@ class CommentMixin:
         max_replies_per_comment: int | None = None,
         source_url: str = "",
         save: bool = True,
-        export: bool = True,
+        export: bool = False,
         feedback_key: str | None = None,
     ) -> dict:
         """Quét bình luận và (mặc định) lưu JSON + Excel/CSV.
@@ -707,17 +730,6 @@ class CommentMixin:
         )
         result["json_path"] = json_path
 
-        if export:
-            print("[Comments] Bắt đầu xuất CSV/XLSX...")
-            output_dir = self.exports_dir or os.path.join(
-                APP_DIR, "data", "processed"
-            )
-            result["export_paths"] = export_comments_to_spreadsheet(
-                json_path, output_dir=output_dir
-            )
-            print(
-                f"[Comments] Xuất xong: {result['export_paths'] or 'không có file'}"
-            )
         return result
 
     def scan_post_comments_from_url(
@@ -727,7 +739,7 @@ class CommentMixin:
         max_comments: int | None = None,
         max_replies_per_comment: int | None = None,
         save: bool = True,
-        export: bool = True,
+        export: bool = False,
     ) -> dict:
         """Quét bình luận từ URL/ID bài viết (hỗ trợ cả Reel)."""
         print(f"[Comments] Nhận yêu cầu quét từ: {post_url_or_id}")

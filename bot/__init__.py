@@ -475,8 +475,14 @@ class FacebookBot(
             if folder:
                 os.makedirs(folder, exist_ok=True)
 
-        with open(filename, "a", encoding="utf-8") as f:
-            f.write(json.dumps(res_data, ensure_ascii=False) + "\n")
+        from services.performance import append_json, compact_response
+        if not hasattr(self, "_debug_raw_responses"):
+            try:
+                with open(os.path.join(APP_DIR, "storage", "config.json"), encoding="utf-8") as stream:
+                    self._debug_raw_responses = bool(json.load(stream).get("debug_raw_responses", False))
+            except (OSError, ValueError):
+                self._debug_raw_responses = False
+        append_json(filename, res_data if self._debug_raw_responses else compact_response(res_data))
 
     def get_numeric_group_id(self, group_input: str = None) -> str:
         """
@@ -745,21 +751,6 @@ class FacebookBot(
         if unlimited:
             print(f"\n[HOÀN THÀNH] Đã cào TẤT CẢ {len(collected_uids)} UIDs trong nhóm!")
 
-        # Xuất kết quả (data/<uid>/raw → data/<uid>/exports)
-        raw_path = os.path.join(
-            self.data_dir or os.path.join(APP_DIR, "data", "raw"),
-            f"{group_id}.jsonl",
-        )
-        if os.path.exists(raw_path):
-            convert_to_spreadsheet(
-                raw_path, f"{group_id}.xlsx", output_dir=self.exports_dir
-            )
-            convert_to_spreadsheet(
-                raw_path, f"{group_id}.csv", output_dir=self.exports_dir
-            )
-        else:
-            print(f"[Export] Không tìm thấy {raw_path}, bỏ qua xuất Excel/CSV.")
-
         return len(collected_uids)
 
     def prepare_post_scan_analysis(
@@ -1025,13 +1016,8 @@ class FacebookBot(
             )
             print(f"[Post Scan] Đã lưu {len(posts)} bài vào {file_path}.")
 
-            # Xuất thêm Excel/CSV; lỗi export không được làm hỏng kết quả JSON.
-            try:
-                export_paths = export_posts_to_spreadsheet(
-                    file_path, output_dir=self.exports_dir
-                )
-            except Exception as error:
-                print(f"[Post Scan] Không xuất được Excel/CSV: {error}")
+            from services.collection_store import store_batch
+            store_batch(self, "posts", posts)
 
         if self.is_stopped():
             status = "stopped"
@@ -1731,6 +1717,8 @@ class FacebookBot(
             insert_to_editor(editor, current_chunk)
 
     def send_message_via_uid(self, uid, content, image_paths=None, typing_delay_range=None):
+        self.last_message_status = "failed"
+        self.last_message_error = ""
         def human_delay(min_sec=0.5, max_sec=1.5):
             """Tạo khoảng trễ ngẫu nhiên mô phỏng sự suy nghĩ của người dùng"""
             time.sleep(random.uniform(min_sec, max_sec))
@@ -1883,7 +1871,12 @@ class FacebookBot(
             if image_paths:
                 try:
                     from .chat_images import paste_chat_images
-                    paste_chat_images(self.driver, chatbox, image_paths)
+                    from .chat_images import image_png_base64
+                    signature = tuple((os.path.abspath(p), os.stat(p).st_mtime_ns, os.stat(p).st_size) for p in image_paths)
+                    if getattr(self, "_sms_image_signature", None) != signature:
+                        self._sms_prepared_images = [image_png_base64(p) for p in image_paths]
+                        self._sms_image_signature = signature
+                    paste_chat_images(self.driver, chatbox, image_paths, prepared=self._sms_prepared_images)
                     print(f"[SMS] Đã dán {len(image_paths)} ảnh vào chat")
                 except Exception as e:
                     raise RuntimeError(
@@ -1898,10 +1891,13 @@ class FacebookBot(
 
                 # Giả lập nhấn ENTER để gửi tin nhắn một cách tự nhiên
                 if not IS_TEST:
+                    self.last_message_status = "attempted"
                     chatbox.send_keys(Keys.ENTER)
+                else:
+                    self.last_message_status = "test"
                 
                 human_delay(1.5, 3.0) # Đợi tin nhắn chuyển trạng thái "Đã gửi"
-                print("[🔑] Gửi thành công!")
+                print("[SMS] " + ("Chạy thử, chưa gửi" if IS_TEST else "Đã thao tác gửi, chưa xác nhận từ máy chủ"))
 
             except Exception as e:
                 raise Exception(f"[SEND_MESSAGE_FAILED] UID={uid}") from e
@@ -1912,6 +1908,7 @@ class FacebookBot(
 
         except Exception as e:
             print(f"[❌] {e}")
+            self.last_message_error = str(e)
             return False
 
     def scrape_joined_groups(self):
@@ -1919,18 +1916,32 @@ class FacebookBot(
         Hàm cào danh sách Group đã tham gia từ trang /groups/joins
         Chỉ tập trung tìm kiếm trong vùng nội dung chính (role="main")
         """
+        progress = getattr(self, 'group_progress', lambda text: None)
+        def wait(seconds):
+            event = getattr(self, 'stop_event', None)
+            if event is not None:
+                if event.wait(seconds):
+                    raise InterruptedError('Đã dừng cập nhật nhóm')
+            else:
+                time.sleep(seconds)
         print("🔄 Đang truy cập trang danh sách Nhóm đã tham gia...")
+        if self.is_stopped():
+            raise InterruptedError('Đã dừng cập nhật nhóm')
+        progress('Đang tải trang nhóm đã tham gia…')
         self.driver.get("https://www.facebook.com/groups/joins")
-        time.sleep(4) # Đợi trang tải các group đầu tiên
+        wait(4)
 
         # Vòng lặp cuộn trang để tải hết danh sách Group
         last_height = self.driver.execute_script("return document.body.scrollHeight")
         scroll_attempts = 10 
         
         for i in range(scroll_attempts):
+            if self.is_stopped():
+                raise InterruptedError('Đã dừng cập nhật nhóm')
+            progress(f'Đang tải thêm nhóm · lượt cuộn {i + 1}/{scroll_attempts}')
             print(f"📜 Đang cuộn trang lần {i+1}/{scroll_attempts}...")
             self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
-            time.sleep(3) 
+            wait(3)
             
             new_height = self.driver.execute_script("return document.body.scrollHeight")
             if new_height == last_height:
@@ -1950,6 +1961,8 @@ class FacebookBot(
             print(f"📊 Phát hiện {len(group_items)} khối group item trong khu vực nội dung chính.")
 
             for item in group_items:
+                if self.is_stopped():
+                    raise InterruptedError('Đã dừng cập nhật nhóm')
                 try:
                     # 3. Tìm thẻ <a> chứa link nhóm bên trong item
                     a_tag = item.find_element(By.XPATH, ".//a[contains(@href, '/groups/')]")
@@ -1960,6 +1973,8 @@ class FacebookBot(
                     if not title:
                         all_links = item.find_elements(By.XPATH, ".//a[contains(@href, '/groups/')]")
                         for link in all_links:
+                            if self.is_stopped():
+                                raise InterruptedError('Đã dừng cập nhật nhóm')
                             if link.text.strip():
                                 title = link.text.strip()
                                 break
@@ -1973,7 +1988,11 @@ class FacebookBot(
                         if not group_id or group_id in ["joins", "feed", "discover", "create"]:
                             continue
 
+                        if self.is_stopped():
+                            raise InterruptedError('Đã dừng cập nhật nhóm')
                         numeric_id = self.get_numeric_group_id(group_id) or group_id
+                        if self.is_stopped():
+                            raise InterruptedError('Đã dừng cập nhật nhóm')
                         resolved_id = str(numeric_id)
 
                         group_info = {
@@ -1988,13 +2007,20 @@ class FacebookBot(
                         ):
                             print(f"✅ Đã tìm thấy: {title} (ID: {resolved_id})")
                             joined_groups.append(group_info)
+                            progress(f'Đã tìm thấy {len(joined_groups)} nhóm…')
                             
+                except InterruptedError:
+                    raise
                 except Exception:
+                    if self.is_stopped():
+                        raise InterruptedError('Đã dừng cập nhật nhóm')
                     continue
 
+        except InterruptedError:
+            raise
         except Exception as e:
             print(f"❌ Không tìm thấy vùng nội dung chính (role='main'). Lỗi: {e}")
-            return []
+            raise RuntimeError(f'Không đọc được danh sách nhóm: {e}') from e
 
         print(f"🎉 Đã lọc và trích xuất thành công {len(joined_groups)} nhóm đã tham gia.")
         return joined_groups

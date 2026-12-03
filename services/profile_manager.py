@@ -30,6 +30,7 @@ DEFAULT_CONFIG = {
     "profile_mode": "persistent",
     "max_browsers": 1,
     "demo_mode": False,
+    "auto_update_groups": True,
 }
 
 

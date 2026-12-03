@@ -19,7 +19,7 @@ class ShareScreenBehaviorTests(unittest.TestCase):
         driver = factory.return_value
         driver.share_story_graphql.return_value = ("Thành công", None)
         PostScreen.run_sharing(screen, "123", "456", "text", {None: "Cá nhân"}, "ua", True, "group")
-        factory.assert_called_once_with(True, capture_network=False)
+        factory.assert_called_once_with(True, capture_network=False, stop_event=screen.stop_event)
         driver.share_story_graphql.assert_called_once_with("123", "Group", "456", "text", None)
         driver.close.assert_called_once()
 

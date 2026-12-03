@@ -147,7 +147,7 @@ class CollectReactionsTest(unittest.TestCase):
             {item["reaction_type"] for item in reactions}, {"SUPPORT"}
         )
 
-    def test_scan_saves_json_and_exports_csv_xlsx(self):
+    def test_scan_saves_internal_json_without_spreadsheet_export(self):
         first_page = load_sample()
         first_page["data"]["node"]["reactors"]["page_info"][
             "has_next_page"
@@ -165,7 +165,8 @@ class CollectReactionsTest(unittest.TestCase):
             )
 
             self.assertTrue(os.path.exists(result["json_path"]))
-            self.assertEqual(set(result["export_paths"]), {"csv", "xlsx"})
+            self.assertEqual(result["export_paths"], {})
+            self.assertFalse(os.path.exists(self.worker.exports_dir))
             with open(result["json_path"], encoding="utf-8") as file:
                 payload = json.load(file)
             self.assertEqual(payload["post_id"], "1646854353510601")
@@ -173,17 +174,7 @@ class CollectReactionsTest(unittest.TestCase):
             self.assertNotIn("raw_node", payload["reactions"][0])
             self.assertTrue(payload["reactions"][0]["scraped_at"])
 
-            csv_df = pd.read_csv(
-                result["export_paths"]["csv"],
-                encoding="utf-8-sig",
-                dtype={"user_id": str},
-            )
-            self.assertEqual(
-                list(csv_df.columns), list(bot.REACTION_EXPORT_COLUMNS)
-            )
-            self.assertEqual(len(csv_df), 3)
-            self.assertEqual(csv_df.loc[0, "user_id"], "61564271999035")
-            self.assertEqual(csv_df.loc[0, "reaction_type"], "LIKE")
+
 
 
 class ExportReactionsTest(unittest.TestCase):

@@ -139,7 +139,7 @@ class CollectCommentsTest(unittest.TestCase):
         self.assertEqual(len(comments), 20)
         self.assertEqual(self.worker.reply_requests, [])
 
-    def test_scan_saves_json_and_exports_csv_xlsx(self):
+    def test_scan_saves_internal_json_without_spreadsheet_export(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             self.worker.data_dir = os.path.join(temp_dir, "raw")
             self.worker.exports_dir = os.path.join(temp_dir, "exports")
@@ -152,24 +152,15 @@ class CollectCommentsTest(unittest.TestCase):
             )
 
             self.assertTrue(os.path.exists(result["json_path"]))
-            self.assertEqual(set(result["export_paths"]), {"csv", "xlsx"})
+            self.assertEqual(result["export_paths"], {})
+            self.assertFalse(os.path.exists(self.worker.exports_dir))
             with open(result["json_path"], encoding="utf-8") as file:
                 payload = json.load(file)
             self.assertEqual(payload["post_id"], "1473471161654707")
             self.assertEqual(payload["comment_count"], 3)
             self.assertNotIn("raw_node", payload["comments"][0])
 
-            csv_df = pd.read_csv(
-                result["export_paths"]["csv"],
-                encoding="utf-8-sig",
-                dtype={"comment_id": str},
-            )
-            self.assertEqual(
-                list(csv_df.columns), list(bot.COMMENT_EXPORT_COLUMNS)
-            )
-            self.assertEqual(len(csv_df), 3)
-            self.assertEqual(csv_df.loc[0, "comment_id"], "1812644306743133")
-            self.assertEqual(csv_df.loc[0, "reaction_count"], 27)
+
 
 
 class ExportCommentsTest(unittest.TestCase):

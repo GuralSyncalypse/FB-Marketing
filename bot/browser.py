@@ -195,7 +195,34 @@ class BrowserMixin:
         except Exception as e:
             print(f"⚠️ Không thể lưu checkpoint: {e}")
 
-    def start_browser(
+    def start_browser(self, uid, user_agent=None, proxy=None, session=None):
+        from services.browser_queue import browser_queue
+        try:
+            key = normalize_uid(uid)
+        except ValueError:
+            self.last_start_error = "invalid_uid"
+            return False
+        print(f"[{key}] Đang chờ lượt Chrome (tối đa {browser_queue.limit} phiên)...")
+        if not browser_queue.acquire(key, self.is_stopped):
+            self.last_start_error = "stopped"
+            return False
+        self._browser_queue_uid = key
+        ok = False
+        try:
+            ok = self._start_browser(uid, user_agent, proxy, session)
+            return ok
+        finally:
+            if not ok:
+                self._release_browser_slot()
+
+    def _release_browser_slot(self):
+        from services.browser_queue import browser_queue
+        uid = getattr(self, "_browser_queue_uid", None)
+        if uid is not None:
+            self._browser_queue_uid = None
+            browser_queue.release(uid)
+
+    def _start_browser(
         self,
         uid: str,
         user_agent: str = None,
@@ -215,6 +242,9 @@ class BrowserMixin:
             self.last_start_error = "invalid_uid"
             return False
 
+        if self.is_stopped():
+            self.last_start_error = "stopped"
+            return False
         if not self._acquire_profile_lock(uid):
             self.last_start_error = "profile_in_use"
             return False
@@ -224,6 +254,8 @@ class BrowserMixin:
         if not mutex.acquired:
             self.last_start_error = "profile_in_use"
             self._release_profile_lock()
+
+            self._release_browser_slot()
             return False
         self._uid_mutex = mutex
 
@@ -298,8 +330,20 @@ class BrowserMixin:
         print(f"[{uid}] [Selenium] Khởi tạo Chrome (profile={profile.mode.value})...")
         self.driver = None
         try:
+            if self.is_stopped():
+                self._abort_start("stopped")
+                return False
             service = cached_chrome_service(options)
+            if self.is_stopped():
+                self._abort_start("stopped")
+                return False
             self.driver = webdriver.Chrome(options=options, service=service)
+            command_timeout = getattr(self, "command_timeout_seconds", None)
+            if command_timeout is not None:
+                self.driver.command_executor.client_config.timeout = command_timeout
+            if self.is_stopped():
+                self._abort_start("stopped")
+                return False
         except Exception as e:
             print(f"[{uid}] ❌ Lỗi khởi tạo Chrome Driver: {e}")
             self._abort_start("browser_start_failed")
@@ -308,7 +352,7 @@ class BrowserMixin:
         # 4. TRUY CẬP VÀ XỬ LÝ ĐĂNG NHẬP
         try:
             print(f"[{uid}] Chrome đã mở. Đang kiểm tra phiên đăng nhập...", flush=True)
-            self.driver.set_page_load_timeout(45)
+            self.driver.set_page_load_timeout(getattr(self, "navigation_timeout_seconds", 45))
             result = login_session(
                 self.driver,
                 uid,
@@ -339,6 +383,8 @@ class BrowserMixin:
         Thứ tự quan trọng: nếu nhả lock trước khi chrome.exe chết, task kế tiếp
         sẽ mở lại đúng profile đó và gặp lỗi DevToolsActivePort.
         """
+        self._sms_prepared_images = None
+        self._sms_image_signature = None
         session = self._session
         profile_path = self._profile_path
 
@@ -353,12 +399,17 @@ class BrowserMixin:
             if profile_path and os.path.isdir(profile_path):
                 wait_for_profile_release(profile_path, timeout=6)
         finally:
-            if session is not None:
-                dispose_session(session)
-            self._session = None
-            self._profile_path = None
-            self._release_uid_mutex()
-            self._release_profile_lock()
+            try:
+                if session is not None:
+                    dispose_session(session)
+            finally:
+                self._session = None
+                self._profile_path = None
+                try:
+                    self._release_uid_mutex()
+                    self._release_profile_lock()
+                finally:
+                    self._release_browser_slot()
 
     def _release_uid_mutex(self):
         mutex = self._uid_mutex

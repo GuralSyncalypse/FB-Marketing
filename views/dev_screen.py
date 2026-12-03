@@ -267,6 +267,7 @@ class DevelopScreen(ctk.CTkFrame):
             self.stop_event.clear()
             self.current_bot = bot.FacebookBot(
                 visualize=self.controller.is_demo_mode,
+                browser_mode="analysis",
                 stop_event=self.stop_event,
             )
             self.after(0, lambda: self.lbl_status.configure(text="Trạng thái: Đang đăng nhập...", text_color=status_color("orange")))
