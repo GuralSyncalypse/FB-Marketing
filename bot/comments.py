@@ -88,14 +88,23 @@ def _url_pfbid(target):
 
 
 def _story_feedback_keys(html, post_id):
-    """Collect feedback references owned by this post, skipping nested comments/stories."""
-    keys = set()
+    """Prefer explicit post ownership; never inherit it into comment branches."""
+    post_id = str(post_id)
+    direct_keys = set()
+    inherited_keys = set()
+    comment_branches = {
+        "comments", "top_level_comments", "replies", "replies_connection",
+        "comment", "comment_action_links", "parent_object_ent",
+    }
+
     def visit(value, owner=None):
         if isinstance(value, list):
             for child in value:
                 visit(child, owner)
         elif isinstance(value, dict):
-            if value.get("__typename") in {"Story", "Comment"} or "post_id" in value:
+            if value.get("__typename") == "Comment":
+                return
+            if value.get("__typename") == "Story" or "post_id" in value:
                 owner = str(value.get("post_id") or "")
             feedback = value.get("feedback")
             if owner == post_id and isinstance(feedback, dict):
@@ -104,8 +113,15 @@ def _story_feedback_keys(html, post_id):
                 except (ValueError, UnicodeError):
                     decoded = ""
                 if re.fullmatch(r"feedback:pfbid[A-Za-z0-9]+", decoded):
+                    keys = direct_keys if str(value.get("post_id") or "") == post_id else inherited_keys
                     keys.add(decoded.split(":", 1)[1])
-            for child in value.values():
+            for name, child in value.items():
+                # A feedback object can itself contain comments and parent references.
+                # Its nested feedback IDs cannot establish ownership of this story.
+                if name in comment_branches or (
+                    name == "feedback" and isinstance(child, dict) and child.get("id")
+                ):
+                    continue
                 if isinstance(child, (dict, list)):
                     visit(child, owner)
     for script in re.findall(r'<script\b[^>]*type=["\']application/json["\'][^>]*>(.*?)</script>', html, re.S | re.I):
@@ -114,7 +130,7 @@ def _story_feedback_keys(html, post_id):
                 visit(json.loads(script))
             except ValueError:
                 continue
-    return keys
+    return direct_keys or inherited_keys
 
 
 def _comment_rows(comments: list[dict]) -> list[dict]:

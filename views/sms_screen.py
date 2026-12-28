@@ -6,10 +6,12 @@ import time
 
 import customtkinter as ctk
 import tkinter as tk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import bot
 from services.gemini_writer import GeminiRewriter
+from services.data_library import DataLibrary
+from services.message_templates import render_message
 from services.ui_theme import (
 	BG_PANEL,
 	INFO_COLOR,
@@ -130,10 +132,18 @@ class SmsScreen(ctk.CTkFrame):
 			font=ctk.CTkFont(family="Segoe UI", size=12),
 		)
 		self.txt_content.pack(fill="x", pady=(0, 4))
+		template_bar = ctk.CTkFrame(content_frame.body, fg_color="transparent")
+		template_bar.pack(fill="x", pady=4)
+		self.template_choice = ctk.CTkOptionMenu(template_bar, values=["Chọn mẫu"], command=self.load_template)
+		self.template_choice.pack(side="left", fill="x", expand=True)
+		ctk.CTkButton(template_bar, text="Lưu mẫu", width=75, command=self.save_template).pack(side="left", padx=3)
+		ctk.CTkButton(template_bar, text="Xóa mẫu", width=75, command=self.delete_template).pack(side="left")
+		ctk.CTkButton(content_frame.body, text="Xem trước với người nhận đầu tiên", command=self.preview_message).pack(fill="x", pady=4)
+		self.refresh_templates()
 
 		ctk.CTkLabel(
 			content_frame.body,
-			text="💡 Nội dung trong ngoặc nhọn { } sẽ được giữ nguyên khi AI viết lại.",
+			text="Dùng {ten} cho tên khách, {uid} cho UID. AI giữ nguyên các biến này.",
 			font=ctk.CTkFont(size=11, slant="italic"),
 			text_color=INFO_COLOR,
 			anchor="w",
@@ -216,6 +226,7 @@ class SmsScreen(ctk.CTkFrame):
 		self.btn_stop.pack(fill="x", pady=4)
 		self.lbl_status = ctk.CTkLabel(footer_frame, text="Sẵn sàng")
 		self.lbl_status.pack(anchor="w")
+		ctk.CTkButton(footer_frame, text="Kết quả / Thử lại mục lỗi", command=self.show_results).pack(fill="x", pady=4)
 
 		# ================= CỘT BÊN PHẢI: DANH SÁCH UIDS =================
 		right_frame = TitledFrame(
@@ -276,6 +287,101 @@ class SmsScreen(ctk.CTkFrame):
 		btn_clear_all.pack(side="right", fill="x", expand=True, padx=(3, 0))
 
 	# ================= LOGIC HÀM PHỤ TRỢ =================
+	def refresh_templates(self):
+		library = DataLibrary(os.path.join(bot.APP_DIR, "data"))
+		try:
+			self.saved_templates = dict(library.templates())
+		finally:
+			library.db.close()
+		self.template_choice.configure(values=list(self.saved_templates) or ["Chọn mẫu"])
+		self.template_choice.set("Chọn mẫu")
+
+	def load_template(self, name):
+		if name in self.saved_templates:
+			self.txt_content.delete("1.0", tk.END)
+			self.txt_content.insert("1.0", self.saved_templates[name])
+
+	def save_template(self):
+		content = self.txt_content.get("1.0", tk.END).strip()
+		if not content:
+			messagebox.showinfo("Mẫu tin", "Hãy nhập nội dung mẫu.")
+			return
+		name = simpledialog.askstring("Lưu mẫu", "Tên mẫu:", parent=self.parent)
+		if not name or not name.strip():
+			return
+		if name.strip() in self.saved_templates and not messagebox.askyesno("Lưu mẫu", "Ghi đè mẫu đã có?"):
+			return
+		library = DataLibrary(os.path.join(bot.APP_DIR, "data"))
+		try:
+			library.save_template(name, content)
+		finally:
+			library.db.close()
+		self.refresh_templates()
+		self.template_choice.set(name.strip())
+
+	def delete_template(self):
+		name = self.template_choice.get()
+		if name not in self.saved_templates or not messagebox.askyesno("Xóa mẫu", f"Xóa mẫu {name}?"):
+			return
+		library = DataLibrary(os.path.join(bot.APP_DIR, "data"))
+		try:
+			library.delete_template(name)
+		finally:
+			library.db.close()
+		self.refresh_templates()
+
+	def preview_message(self):
+		if not self.user_list:
+			messagebox.showinfo("Xem trước", "Hãy chọn người nhận trước.")
+			return
+		content = render_message(self.txt_content.get("1.0", tk.END).strip(), self.user_list[0])
+		messagebox.showinfo("Xem trước (trước khi AI viết lại)", content or "Chỉ gửi ảnh")
+
+	def show_results(self):
+		campaign = self.ent_campaign.get().strip()
+		library = DataLibrary(os.path.join(bot.APP_DIR, "data"))
+		try:
+			rows = library.campaign_results(campaign)
+		finally:
+			library.db.close()
+		window = ctk.CTkToplevel(self.parent)
+		window.title(f"Kết quả · {campaign}")
+		window.geometry("850x450")
+		labels = {"confirmed": "Đã xác nhận gửi", "attempted": "Đã thao tác gửi (chưa xác nhận)",
+			"failed": "Lỗi", "skipped": "Bỏ qua", "sending": "Đang gửi / chưa rõ kết quả", "test": "Chạy thử"}
+		table = ttk.Treeview(window, columns=("uid", "status", "detail", "account", "time"), show="headings")
+		for col, title in zip(table["columns"], ["UID", "Kết quả", "Chi tiết", "Tài khoản", "Thời gian"]):
+			table.heading(col, text=title)
+			table.column(col, width=155)
+		for uid, status, detail, account, stamp in rows:
+			table.insert("", "end", values=(uid, labels.get(status, status), detail, account, stamp))
+		scroll = ttk.Scrollbar(window, orient="vertical", command=table.yview)
+		scroll.pack(side="right", fill="y")
+		table.configure(yscrollcommand=scroll.set)
+		table.pack(fill="both", expand=True)
+		ctk.CTkLabel(window, text="Kết quả mới nhất mỗi người nhận. Không thử lại mục đã thao tác gửi hoặc chưa rõ kết quả.").pack()
+		def retry():
+			if self.btn_start.cget("state") == "disabled":
+				messagebox.showinfo("Thử lại", "Hãy đợi tác vụ hiện tại kết thúc.")
+				return
+			library = DataLibrary(os.path.join(bot.APP_DIR, "data"))
+			try:
+				recipients = library.retry_recipients(campaign)
+			finally:
+				library.db.close()
+			if not recipients:
+				messagebox.showinfo("Thử lại", "Không có mục lỗi đủ điều kiện để thử lại.")
+				return
+			self.user_list = recipients
+			self.listbox_uids.delete(0, tk.END)
+			for recipient in recipients:
+				self.listbox_uids.insert(tk.END, f"{recipient['user_id']} - {recipient['name']}")
+			self.ent_campaign.delete(0, tk.END)
+			self.ent_campaign.insert(0, campaign)
+			window.destroy()
+			self.lbl_status.configure(text=f"Đã nạp {len(recipients)} mục lỗi. Kiểm tra nội dung rồi bấm chạy.")
+		ctk.CTkButton(window, text="Nạp lại riêng mục lỗi", command=retry).pack(pady=8)
+
 	def browse_image(self):
 		"""Mở hộp thoại chọn NHIỀU hình ảnh cùng lúc."""
 		file_paths = filedialog.askopenfilenames(
@@ -552,23 +658,31 @@ class SmsScreen(ctk.CTkFrame):
 				# Nếu bật AI -> Viết lại biến thể mới
 				if use_ai and rewriter:
 					ai_variant = rewriter.generate_variant(content, extra_note=ai_note)
-					if ai_variant:
+					if ai_variant and all(ai_variant.count(token) == content.count(token) for token in ("{ten}", "{uid}")):
 						msg_to_send = ai_variant  # Gán kết quả AI trả về
 
+				msg_to_send = render_message(msg_to_send, user_data)
 				# Gửi tin nhắn qua Selenium
 				if self.stop_event.is_set():
 					break
 				self.after(0, lambda i=idx + 1: self.lbl_status.configure(text=f"Đang gửi {i}/{total_users}"))
 				history_id, reason = library.claim_sms(target_uid, settings["campaign"], user)
 				if history_id is None:
+					library.sms_record(target_uid, settings["campaign"], user, "skipped", reason)
 					continue
-				success = obj.send_message_via_uid(
-					target_uid,
-					msg_to_send,
-					image_paths=valid_image_paths,
-					typing_delay_range=(settings["typing_min"], settings["typing_max"]),
-				)
-				status = getattr(obj, "last_message_status", "attempted" if success else "failed")
+				obj.last_message_status = "sending"
+				obj.last_message_error = ""
+				try:
+					success = obj.send_message_via_uid(
+						target_uid,
+						msg_to_send,
+						image_paths=valid_image_paths,
+						typing_delay_range=(settings["typing_min"], settings["typing_max"]),
+					)
+				except Exception as exc:
+					success = False
+					obj.last_message_error = str(exc)
+				status = getattr(obj, "last_message_status", "sending")
 				library.sms_finish(history_id, status, getattr(obj, "last_message_error", ""))
 				if success and status in {"attempted", "confirmed"}:
 					success_count += 1
@@ -581,11 +695,18 @@ class SmsScreen(ctk.CTkFrame):
 					self.stop_event.wait(random.uniform(settings["delay_min"], settings["delay_max"]))
 
 			# 3. Thông báo kết quả sau khi hoàn thành
+			results = library.campaign_results(settings["campaign"])
+			counts = {status: sum(row[1] == status for row in results) for status in
+				("confirmed", "attempted", "failed", "skipped", "sending", "test")}
+			summary = (f"{'Đã dừng' if self.stop_event.is_set() else 'Hoàn thành'}\n"
+				f"Kết quả mới nhất trong chiến dịch:\nĐã xác nhận: {counts['confirmed']} · Đã thao tác gửi: {counts['attempted']}\n"
+				f"Lỗi: {counts['failed']} · Bỏ qua: {counts['skipped']} · Chưa rõ: {counts['sending']} · Chạy thử: {counts['test']}\n"
+				"Bấm Kết quả / Thử lại mục lỗi để xem chi tiết.")
 			self.after(
 				0,
-				lambda: messagebox.showinfo(
+				lambda text=summary: messagebox.showinfo(
 					"Thông báo",
-					f"{'Đã dừng' if self.stop_event.is_set() else 'Hoàn thành'}\nĐã thao tác gửi: {success_count}/{total_users}\nXem lịch sử và lượt bỏ qua trong Kho dữ liệu.",
+					text,
 				),
 			)
 

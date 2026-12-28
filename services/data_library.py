@@ -6,6 +6,7 @@ import time
 import re
 from datetime import datetime
 from pathlib import Path
+from services.post_metrics import METRICS, metric_value
 
 
 class DataLibrary:
@@ -13,6 +14,7 @@ class DataLibrary:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.root / "library.sqlite3", timeout=30)
+        self.db.create_function("casefold", 1, lambda value: str(value or "").casefold())
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS runs (
@@ -45,6 +47,15 @@ class DataLibrary:
                 status TEXT, detail TEXT, stamp INTEGER
             );
             CREATE INDEX IF NOT EXISTS sms_uid ON sms_history(uid,campaign,status);
+            CREATE TABLE IF NOT EXISTS comment_authors(
+                path TEXT, comment_id TEXT, uid TEXT, PRIMARY KEY(path,comment_id)
+            );
+            CREATE INDEX IF NOT EXISTS comment_author_lookup ON comment_authors(comment_id);
+            CREATE TABLE IF NOT EXISTS post_metrics(
+                path TEXT, post_id TEXT, payload TEXT, PRIMARY KEY(path,post_id)
+            );
+            CREATE INDEX IF NOT EXISTS post_metrics_lookup ON post_metrics(post_id);
+            CREATE TABLE IF NOT EXISTS message_templates(name TEXT PRIMARY KEY,content TEXT);
             CREATE VIEW IF NOT EXISTS visible_runs AS SELECT * FROM runs r WHERE NOT EXISTS
                 (SELECT 1 FROM trash t WHERE t.kind='Lần thu thập' AND t.ident=r.path);
             CREATE VIEW IF NOT EXISTS visible_entries AS SELECT e.* FROM entries e
@@ -67,7 +78,9 @@ class DataLibrary:
                     stat = path.stat()
                     version = (stat.st_mtime_ns, stat.st_size)
                     if (self.db.execute("SELECT stamp,size FROM runs WHERE path=?", (key,)).fetchone() == version
+                            and (kind != "posts" or self.db.execute("SELECT 1 FROM post_metrics WHERE path=? LIMIT 1", (key,)).fetchone())
                             and self.db.execute("SELECT 1 FROM collection_clock WHERE path=?", (key,)).fetchone()
+                            and (kind != "comments" or self.db.execute("SELECT 1 FROM comment_authors WHERE path=? LIMIT 1", (key,)).fetchone())
                             and (kind == "posts" or self.db.execute("SELECT 1 FROM uid_sources WHERE path=? LIMIT 1", (key,)).fetchone())):
                         continue
                     with self.db, path.open(encoding="utf-8-sig") as stream:
@@ -91,6 +104,8 @@ class DataLibrary:
                         if estimated and rows:
                             estimated = not all(not self.collection_time(row.get('collected_at') or row.get('scraped_at'), '', stamp)[1] for row in rows)
                         self.db.execute("DELETE FROM uid_sources WHERE path=?", (key,))
+                        self.db.execute("DELETE FROM comment_authors WHERE path=?", (key,))
+                        self.db.execute("DELETE FROM post_metrics WHERE path=?", (key,))
                         self._sources(key, kind, rows, stamp)
                         self.db.execute("INSERT OR REPLACE INTO collection_clock VALUES (?,?)", (key, int(estimated)))
                         self.db.execute("INSERT OR REPLACE INTO runs VALUES (?,?,?)", (key, *version))
@@ -129,9 +144,16 @@ class DataLibrary:
 
     def _sources(self, path, kind, rows, stamp):
         for row in rows:
+            if kind == "posts" and row.get("post_id"):
+                payload = {key: metric_value(row.get(key)) for key in METRICS}
+                self.db.execute("INSERT OR REPLACE INTO post_metrics VALUES (?,?,?)",
+                                (path, str(row["post_id"]), json.dumps(payload, ensure_ascii=False)))
             uid = str(row.get("author_id") or row.get("user_id") or row.get("id") or "")
             if not uid or kind == "posts":
                 continue
+            if kind == "comments" and row.get("comment_id"):
+                self.db.execute("INSERT OR REPLACE INTO comment_authors VALUES (?,?,?)",
+                                (path, str(row["comment_id"]), uid))
             source = str(row.get("post_id") or row.get("group_id") or Path(path).stem.removeprefix("output_"))
             detail = str(row.get("content") or row.get("reaction_type") or "")
             row_stamp, _ = self.collection_time(row.get("collected_at") or row.get("scraped_at"), "", stamp)
@@ -242,6 +264,64 @@ class DataLibrary:
         return {"sources": sources, "labels": labels, "lists": lists, "history": history,
                 "blocked": bool(self.contact_reason(uid)), "profile": json.loads(profile[0]) if profile else {}, "source_events": events}
 
+    def recipients(self, kind, records, run=""):
+        """Resolve selected records to their authors, never treat comment IDs as UIDs."""
+        found = {}
+        for ident, title, url, source in records:
+            if kind == "Bình luận":
+                rows = self.db.execute("""SELECT DISTINCT a.uid FROM comment_authors a
+                    JOIN visible_entries e ON e.path=a.path AND e.ident=a.comment_id AND e.kind='Bình luận'
+                    WHERE a.comment_id=? AND e.source=? AND (?='' OR a.path=?)""",
+                    (ident, source, run, run)).fetchall()
+                for (uid,) in rows:
+                    profile = self.db.execute("SELECT payload FROM uid_profiles WHERE uid=?", (uid,)).fetchone()
+                    profile = json.loads(profile[0]) if profile else {}
+                    found[uid] = (uid, profile.get("author_name") or profile.get("name") or "bạn",
+                                  profile.get("profile_url") or profile.get("url") or "", source)
+            elif kind in {"Người dùng", "Reaction"}:
+                found[ident] = (ident, title.split(" · ")[0] if kind == "Reaction" else title, url, source)
+        return list(found.values())
+
+    def templates(self):
+        return self.db.execute("SELECT name,content FROM message_templates ORDER BY name").fetchall()
+
+    def post_counts(self, ids, run=""):
+        result = {}
+        ids = list(dict.fromkeys(ids))
+        for offset in range(0, len(ids), 400):
+            chunk = ids[offset:offset + 400]
+            rows = self.db.execute("""SELECT m.post_id,m.payload FROM post_metrics m
+                JOIN visible_runs r ON r.path=m.path
+                WHERE m.post_id IN (""" + ",".join("?" for _ in chunk) + """)
+                AND (?='' OR m.path=?) ORDER BY r.stamp DESC,m.path DESC""", (*chunk, run, run))
+            for ident, payload in rows:
+                result.setdefault(ident, json.loads(payload))
+        return result
+
+    def save_template(self, name, content):
+        if not name.strip() or not content.strip():
+            raise ValueError("Hãy nhập tên và nội dung mẫu.")
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO message_templates VALUES (?,?)", (name.strip(), content))
+
+    def delete_template(self, name):
+        with self.db:
+            self.db.execute("DELETE FROM message_templates WHERE name=?", (name,))
+
+    def campaign_results(self, campaign):
+        return self.db.execute("""SELECT h.uid,h.status,h.detail,h.account,
+            datetime(h.stamp/1000000000,'unixepoch','localtime') FROM sms_history h
+            WHERE h.campaign=? AND h.id=(SELECT max(x.id) FROM sms_history x
+              WHERE x.uid=h.uid AND x.campaign=h.campaign) ORDER BY h.id DESC""", (campaign,)).fetchall()
+
+    def retry_recipients(self, campaign):
+        recipients = []
+        for uid, status, *_ in self.campaign_results(campaign):
+            if status == "failed" and not self.contact_reason(uid, campaign):
+                profile = self.uid_detail(uid)["profile"]
+                recipients.append({"user_id": uid, "name": profile.get("author_name") or profile.get("name") or "bạn"})
+        return recipients
+
     @staticmethod
     def _records(path, kind, rows, stem):
         for row in rows:
@@ -310,6 +390,12 @@ class DataLibrary:
                 FROM visible_runs runs WHERE instr(lower(path),lower(?)) ORDER BY stamp DESC,path""", (search,))
         extra = ""
         params = [kind, run, run, source, source, search]
+        if kind == "Bình luận" and search:
+            terms = [term.strip().casefold() for term in search.split(",") if term.strip()]
+            if terms:
+                params[-1] = ""
+                extra += " AND (" + " OR ".join("instr(casefold(e.title),?)>0" for _ in terms) + ")"
+                params.extend(terms)
         if kind == "Người dùng":
             for name, table, column in [("label", "uid_labels", "label"), ("list", "recipient_members", "name")]:
                 if filters.get(name):

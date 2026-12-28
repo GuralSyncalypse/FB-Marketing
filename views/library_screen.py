@@ -8,6 +8,7 @@ import customtkinter as ctk
 
 import bot
 from services.data_library import DataLibrary
+from services.post_metrics import METRICS, metric_text
 from views.date_picker import DatePicker
 from views.filter_choice import FilterChoice
 
@@ -76,7 +77,11 @@ class LibraryScreen:
             fg_color="#343638", hover_color="#45484b", border_width=1, border_color="#73797d", command=self.show_lists)
         frame = ctk.CTkFrame(parent)
         frame.pack(fill="both", expand=True)
-        self.table = ttk.Treeview(frame, columns=("id", "title", "source"), show="headings")
+        self.table = ttk.Treeview(frame, columns=("id", "title", "source", *METRICS),
+                                  displaycolumns=("id", "title", "source"), show="headings")
+        horizontal = ttk.Scrollbar(frame, orient="horizontal", command=self.table.xview)
+        horizontal.pack(side="bottom", fill="x")
+        self.table.configure(xscrollcommand=horizontal.set)
         scroll = ttk.Scrollbar(frame, command=self.table.yview)
         scroll.pack(side="right", fill="y")
         self.table.configure(yscrollcommand=scroll.set)
@@ -124,7 +129,8 @@ class LibraryScreen:
         self.manage_lists_button.grid(row=1, column=len(second), sticky="sew", padx=6, pady=3)
         self.filter_actions.grid(row=1, column=3, sticky="sew", padx=3, pady=3)
         users = self.kind.get() == "Người dùng"
-        self.search.configure(placeholder_text="Tìm UID hoặc tên người dùng" if users else "Tìm theo ID, nội dung, tên hoặc nguồn")
+        self.search.configure(placeholder_text="Từ khóa bình luận, cách nhau bằng dấu phẩy (khớp một từ khóa)" if self.kind.get() == "Bình luận" else
+                              "Tìm UID hoặc tên người dùng" if users else "Tìm theo ID, nội dung, tên hoặc nguồn")
         if users:
             self.filter_button.pack(side="left", padx=2)
             count = sum(bool(value) for value in self.filters().values())
@@ -419,12 +425,22 @@ class LibraryScreen:
         headings = ("Lần thu thập", "Cập nhật", "Số bản ghi") if runs else ("ID", "Nội dung / tên", "Nguồn")
         if kind == "Thùng rác":
             headings = ("ID / tệp", "Nội dung / tên", "Loại")
+        posts = kind == "Bài viết"
+        self.table.configure(displaycolumns=("id", "title", "source", *METRICS) if posts else ("id", "title", "source"))
+        if posts:
+            headings += ("Bình luận", "Reaction", "Chia sẻ")
+        counts = self.library.post_counts([row[0] for row in self.records], self.run) if posts else {}
         for column, heading in zip(self.table["columns"], headings):
             self.table.heading(column, text=heading)
+            self.table.column(column, width=95 if column in METRICS else 240 if column == "title" else 160,
+                              minwidth=75, stretch=column == "title")
         for index, (ident, title, _, source) in enumerate(self.records):
             display_id = ("Quét bình luận" if "comments_" in ident else "Quét reaction" if "reactions_" in ident else
                           "Quét bài viết" if "posts_" in ident else "Quét UID") if runs else ident
-            self.table.insert("", "end", iid=str(index), values=(display_id, " ".join(title.split())[:220], source))
+            values = (display_id, " ".join(title.split())[:220], source)
+            if posts:
+                values += tuple(metric_text(counts.get(ident, {}).get(key)) for key in METRICS)
+            self.table.insert("", "end", iid=str(index), values=values)
         self.table.selection_set([str(i) for i, row in enumerate(self.records) if self.record_key(row) in self.selected_records])
         self.parent.after_idle(lambda: setattr(self, "rendering", False))
         for child in self.actions.winfo_children():
@@ -432,6 +448,8 @@ class LibraryScreen:
         actions = {
             "Bài viết": ["Chia sẻ", "Xem bình luận", "Xem reaction", "Quét bình luận", "Quét reaction"],
             "Người dùng": ["Dùng làm người nhận", "Thêm danh sách", "Bỏ khỏi danh sách", "Không liên hệ", "Cho phép liên hệ"],
+            "Bình luận": ["Dùng làm người nhận"],
+            "Reaction": ["Dùng làm người nhận"],
             "Lần thu thập": ["Mở kết quả"],
         }
         self.action_buttons = {}
@@ -492,12 +510,23 @@ class LibraryScreen:
             messagebox.showinfo("Kho dữ liệu", "Chọn người nhận trong bảng." if action == "Dùng làm người nhận" else "Chọn một dòng trong bảng.")
             return
         ident, _, url, _ = selected[0]
+        if action in {"Quét bình luận", "Quét reaction"} and self.kind.get() == "Bài viết":
+            key = "comments" if action == "Quét bình luận" else "reactions"
+            count = self.library.post_counts([ident], self.run).get(ident, {}).get(key)
+            if count == 0 and not messagebox.askyesno(action,
+                    f"Bài này có 0 {'bình luận' if key == 'comments' else 'reaction'} tại lần thu thập.\n"
+                    "Có thể chưa có dữ liệu để quét. Bạn vẫn muốn mở chức năng quét để kiểm tra lại?"):
+                return
         if action == "Dùng làm người nhận":
             screen = self.controller.open_screen("Bắn SMS")
+            if screen.btn_start.cget("state") == "disabled":
+                messagebox.showinfo("Người nhận", "Hãy đợi tác vụ gửi hiện tại kết thúc.")
+                return
+            recipients = self.library.recipients(self.kind.get(), selected, self.run)
             known = {str(user["user_id"]) for user in screen.user_list}
             added = 0
             blocked = 0
-            for uid, name, link, _ in selected:
+            for uid, name, link, _ in recipients:
                 if self.library.contact_reason(uid):
                     blocked += 1
                     continue
@@ -506,7 +535,8 @@ class LibraryScreen:
                     screen.listbox_uids.insert("end", f"{uid} - {name}")
                     known.add(uid)
                     added += 1
-            messagebox.showinfo("Người nhận", f"Đã thêm {added} người nhận · {blocked} không liên hệ · {len(selected) - added - blocked} trùng.")
+            messagebox.showinfo("Người nhận", f"Đã thêm {added} người nhận · {blocked} không liên hệ · {len(recipients) - added - blocked} trùng.\n"
+                                "Bình luận chưa xác định được tác giả sẽ không được thêm.")
             return
         if action == "Mở kết quả":
             self.run, self.source = ident, ""
@@ -555,6 +585,11 @@ class LibraryScreen:
         else:
             paths = self.library.origins(kind, ident, source)
             info = f"ID: {ident}\nNguồn: {source}\n{url}\n\n{title}\n\nCó trong {len(paths)} lần thu thập"
+            if kind == "Bài viết":
+                counts = self.library.post_counts([ident], self.run).get(ident, {})
+                info += "\n\nSố liệu tại lần thu thập:\n" + " · ".join(
+                    f"{label}: {metric_text(counts.get(key))}" for key, label in
+                    zip(METRICS, ("Bình luận", "Reaction", "Chia sẻ")))
         window = ctk.CTkToplevel(self.table)
         window.title("Chi tiết")
         box = ctk.CTkTextbox(window, width=600, height=400, wrap="word")

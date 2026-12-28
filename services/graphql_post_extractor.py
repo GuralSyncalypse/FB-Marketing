@@ -90,11 +90,8 @@ def _first_dict_with_count(story: dict, key: str) -> dict | None:
                 return {"count": None, "i18n_count": i18n}
     # also try direct paths
     for path in (
-        ("feedback", "reaction_count"),
-        ("feedback", "comment_count"),
-        ("feedback", "share_count"),
-        ("comet_sections", "feedback", "story", "feedback", "reaction_count"),
-        ("comet_sections", "feedback", "story", "feedback", "share_count"),
+        ("feedback", key),
+        ("comet_sections", "feedback", "story", "feedback", key),
     ):
         v = _get_path(story, path)
         if isinstance(v, dict):
