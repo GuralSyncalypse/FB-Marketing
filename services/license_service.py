@@ -33,33 +33,14 @@ from license_sdk import (
 )
 from license_sdk.ui_dialog import show_license_dialog
 
+from services.license_actions import (
+    ACTION_CODES,
+    ACTION_FEATURES,
+    action_code_for,
+    feature_for_action,
+)
+
 PENDING_FILE = Path(APP_DIR) / "storage" / "runtime" / "license_pending.json"
-
-# action của app -> feature trong token license
-ACTION_FEATURES = {
-    "scan_uid": "fb_scrape",
-    "scan_post": "fb_scrape",
-    "scan_comment": "fb_scrape",
-    "scan_reaction": "fb_scrape",
-    "scan_groups": "fb_scrape",
-    "post": "fb_scrape",
-    "share": "fb_scrape",
-    "sms": "crm_push",
-    "export": "advanced_export",
-}
-
-# action_code gửi lên /consume (dùng chung idempotency_key khi retry cùng batch)
-ACTION_CODES = {
-    "scan_uid": "scan_uid",
-    "scan_post": "scan_post",
-    "scan_comment": "scan_comment",
-    "scan_reaction": "scan_reaction",
-    "scan_groups": "scan_groups",
-    "post": "post",
-    "share": "share",
-    "sms": "sms",
-    "export": "export",
-}
 
 DEFAULT_CONFIG = {
     "base_url": "",
@@ -204,7 +185,7 @@ class LicenseService:
     # Gate (gọi trên main thread)
     # ------------------------------------------------------------------
     def require(self, action: str, parent=None, silent: bool = False) -> bool:
-        feature = ACTION_FEATURES.get(action, action)
+        feature = feature_for_action(action)
         if self.manager is None:
             if not silent:
                 self._show_warning(
@@ -291,7 +272,7 @@ class LicenseService:
             self._schedule(lambda: self.open_dialog(None))
             return False
 
-        action_code = ACTION_CODES.get(action, action)
+        action_code = action_code_for(action)
         idempotency_key = uuid.uuid4().hex
 
         try:

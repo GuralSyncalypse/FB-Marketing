@@ -4,6 +4,7 @@ from queue import Queue, Empty
 
 import bot
 from services.group_sync import merge_groups, should_auto_refresh
+from services.license_actions import license_require_action, license_run_action
 
 
 class GroupSyncMixin:
@@ -29,10 +30,7 @@ class GroupSyncMixin:
                 self._group_stop.set()
                 self._group_pending_uid = uid
             return
-        license_require = getattr(self, "license_require", None)
-        if license_require is not None and not license_require(
-            "scan_groups", self, silent=automatic
-        ):
+        if not license_require_action(self, "scan_groups", self, silent=automatic):
             return
         self._group_scan_running = True
         self._group_scan_uid = uid
@@ -45,17 +43,13 @@ class GroupSyncMixin:
         self.group_sync_progress.start()
         self.group_stop_button.configure(state="normal")
         self._refresh_groups_window()
-        license_start = getattr(self, "start_licensed_task", None)
-        if license_start is not None:
-            license_start(
-                "scan_groups",
-                self.run_scan_groups,
-                args=(uid, self.get_user_agent(), False if automatic else self.is_demo_mode, self._group_stop),
-                on_denied=self._abort_group_scan_for_license,
-            )
-        else:
-            threading.Thread(target=self.run_scan_groups,
-                args=(uid, self.get_user_agent(), False if automatic else self.is_demo_mode, self._group_stop), daemon=True).start()
+        license_run_action(
+            self,
+            "scan_groups",
+            self.run_scan_groups,
+            args=(uid, self.get_user_agent(), False if automatic else self.is_demo_mode, self._group_stop),
+            on_denied=self._abort_group_scan_for_license,
+        )
         self.after(100, self._poll_group_sync)
 
     def _abort_group_scan_for_license(self):

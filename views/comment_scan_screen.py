@@ -5,6 +5,7 @@ from tkinter import messagebox, ttk
 import customtkinter as ctk
 
 import bot
+from services.license_actions import license_require_action, license_run_action
 from services.ui_theme import (
     BG_PANEL,
     DangerButton,
@@ -260,8 +261,7 @@ class CommentScanScreen(ctk.CTkFrame):
         }
 
     def start_comment_scan(self):
-        license_require = getattr(self.controller, "license_require", None)
-        if license_require is not None and not license_require("scan_comment", self):
+        if not license_require_action(self.controller, "scan_comment", self):
             return
         config = self._get_configuration()
         if not config:
@@ -289,20 +289,13 @@ class CommentScanScreen(ctk.CTkFrame):
             self.btn_start.configure(state="normal", text="Bắt đầu quét bình luận")
             self.btn_stop.configure(state="disabled")
 
-        license_start = getattr(self.controller, "start_licensed_task", None)
-        if license_start is not None:
-            license_start(
-                "scan_comment",
-                self._run_comment_scan,
-                args=(self.controller.get_uid(), config),
-                on_denied=reset_after_license_denied,
-            )
-        else:
-            threading.Thread(
-                target=self._run_comment_scan,
-                args=(self.controller.get_uid(), config),
-                daemon=True,
-            ).start()
+        license_run_action(
+            self.controller,
+            "scan_comment",
+            self._run_comment_scan,
+            args=(self.controller.get_uid(), config),
+            on_denied=reset_after_license_denied,
+        )
 
     def stop_comment_scan(self):
         self.stop_event.set()

@@ -9,6 +9,7 @@ from tkinter import filedialog, messagebox
 
 import bot
 from bot.graphql import parse_share_link
+from services.license_actions import license_require_action, license_run_action
 from services.ui_theme import (
     BG_PANEL,
     SELECT_COLOR,
@@ -187,8 +188,7 @@ class PostScreen(ctk.CTkFrame):
         self.lbl_status.configure(text="Đang khởi tạo Chrome…")
 
     def start_sharing(self):
-        license_require = getattr(self.controller, "license_require", None)
-        if license_require is not None and not license_require("share", self):
+        if not license_require_action(self.controller, "share", self):
             return
         uid = self.controller.ent_uid_shared.get().strip()
         post_id = self.share_id.get().strip()
@@ -221,22 +221,14 @@ class PostScreen(ctk.CTkFrame):
         self.mode.configure(state="disabled")
         self.btn_start.configure(state="disabled", text="Đang chia sẻ...")
         self._begin()
-        license_start = getattr(self.controller, "start_licensed_task", None)
-        if license_start is not None:
-            license_start(
-                "share",
-                self.run_sharing,
-                args=(uid, post_id, content, destinations, self.controller.get_user_agent(),
-                      self.controller.is_demo_mode, source_kind),
-                on_denied=self._finish_sharing,
-            )
-        else:
-            threading.Thread(
-                target=self.run_sharing,
-                args=(uid, post_id, content, destinations, self.controller.get_user_agent(),
-                      self.controller.is_demo_mode, source_kind),
-                daemon=True,
-            ).start()
+        license_run_action(
+            self.controller,
+            "share",
+            self.run_sharing,
+            args=(uid, post_id, content, destinations, self.controller.get_user_agent(),
+                  self.controller.is_demo_mode, source_kind),
+            on_denied=self._finish_sharing,
+        )
 
     def run_sharing(self, uid, post_id, content, destinations, user_agent, demo,
                     source_kind):
@@ -350,8 +342,7 @@ class PostScreen(ctk.CTkFrame):
         self.refresh_file_list()
 
     def start_posting(self):
-        license_require = getattr(self.controller, "license_require", None)
-        if license_require is not None and not license_require("post", self):
+        if not license_require_action(self.controller, "post", self):
             return
         uid = self.controller.ent_uid_shared.get().strip()
         content = self.txt_content.get("1.0", tk.END).strip()
@@ -384,21 +375,13 @@ class PostScreen(ctk.CTkFrame):
             self.btn_select_images.configure(state="normal")
             self.btn_stop.configure(state="disabled")
 
-        license_start = getattr(self.controller, "start_licensed_task", None)
-        if license_start is not None:
-            license_start(
-                "post",
-                self.run_posting,
-                args=(uid, content, list(self.image_paths), selected_groups),
-                on_denied=reset_after_license_denied,
-            )
-        else:
-            thread = threading.Thread(
-                target=self.run_posting,
-                args=(uid, content, list(self.image_paths), selected_groups),
-                daemon=True,
-            )
-            thread.start()
+        license_run_action(
+            self.controller,
+            "post",
+            self.run_posting,
+            args=(uid, content, list(self.image_paths), selected_groups),
+            on_denied=reset_after_license_denied,
+        )
 
     def run_posting(self, uid, content, image_paths, selected_groups):
         driver = None

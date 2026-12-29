@@ -7,6 +7,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 import bot  # Import module bot chứa FacebookBot
+from services.license_actions import license_require_action, license_run_action
 from services.ui_theme import (
     INFO_COLOR,
     TEXT_MUTED,
@@ -233,8 +234,7 @@ class UidScanScreen(ctk.CTkFrame):
             store_batch(self.current_bot, "members", batch_data, os.path.splitext(os.path.basename(file_name))[0].removeprefix("output_"))
 
     def start_uid_scan(self):
-        license_require = getattr(self.controller, "license_require", None)
-        if license_require is not None and not license_require("scan_uid", self):
+        if not license_require_action(self.controller, "scan_uid", self):
             return
 
         # 1. Lấy và kiểm tra tài khoản đăng nhập
@@ -278,21 +278,13 @@ class UidScanScreen(ctk.CTkFrame):
         self.set_status(f"Đang khởi tạo trình duyệt cho {len(source_groups)} groups...", color="orange")
 
         # 4. Tạo thread chạy Selenium ngầm (daemon=True); trừ quota license trước
-        license_start = getattr(self.controller, "start_licensed_task", None)
-        if license_start is not None:
-            license_start(
-                "scan_uid",
-                self.run_selenium_scan_process,
-                args=(user_id, source_groups, max_members, retries, user_agent),
-                on_denied=self.action_bar.mark_idle,
-            )
-        else:
-            scan_thread = threading.Thread(
-                target=self.run_selenium_scan_process,
-                args=(user_id, source_groups, max_members, retries, user_agent),
-                daemon=True
-            )
-            scan_thread.start()
+        license_run_action(
+            self.controller,
+            "scan_uid",
+            self.run_selenium_scan_process,
+            args=(user_id, source_groups, max_members, retries, user_agent),
+            on_denied=self.action_bar.mark_idle,
+        )
 
     def run_selenium_scan_process(self, user, target_groups, max_members, retries, user_agent=""):
         """Hàm thực thi logic Selenium chạy ngầm trong Thread."""

@@ -9,6 +9,7 @@ import threading
 import urllib.parse
 
 import bot
+from services.license_actions import license_require_action, license_run_action
 from services.ui_theme import (
     DangerButton,
     TitledFrame,
@@ -215,8 +216,7 @@ class DevelopScreen(ctk.CTkFrame):
         return checked_items
 
     def dev_start(self):
-        license_require = getattr(self.controller, "license_require", None)
-        if license_require is not None and not license_require("share", self):
+        if not license_require_action(self.controller, "share", self):
             return
         # Lấy dữ liệu từ giao diện tại luồng chính trước khi truyền vào Thread
         content = self.txt_content.get("1.0", tk.END).strip()
@@ -229,21 +229,13 @@ class DevelopScreen(ctk.CTkFrame):
 
         # Khởi tạo một tiến trình (Thread) riêng cho Selenium của Màn 1
         # daemon=True để khi tắt app tkinter thì tiến trình Selenium này cũng tự tắt theo
-        license_start = getattr(self.controller, "start_licensed_task", None)
-        if license_start is not None:
-            license_start(
-                "share",
-                self.run_selenium_process,
-                args=(uid, content),
-                on_denied=self.reset_ui_buttons,
-            )
-        else:
-            selenium_thread = threading.Thread(
-                target=self.run_selenium_process,
-                args=(uid,content),
-                daemon=True
-            )
-            selenium_thread.start()
+        license_run_action(
+            self.controller,
+            "share",
+            self.run_selenium_process,
+            args=(uid, content),
+            on_denied=self.reset_ui_buttons,
+        )
 
     def dev_stop(self):
         """Hàm xử lý khi người dùng nhấn nút Dừng"""

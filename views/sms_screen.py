@@ -9,6 +9,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import bot
+from services.license_actions import license_require_action, license_run_action
 from services.gemini_writer import GeminiRewriter
 from services.data_library import DataLibrary
 from services.message_templates import render_message
@@ -497,8 +498,7 @@ class SmsScreen(ctk.CTkFrame):
 		self.user_list.clear()
 
 	def start_screen_2(self):
-		license_require = getattr(self.controller, "license_require", None)
-		if license_require is not None and not license_require("sms", self):
+		if not license_require_action(self.controller, "sms", self):
 			return
 		# Lấy dữ liệu từ giao diện tại luồng chính trước khi truyền vào Thread
 		content = self.txt_content.get("1.0", tk.END).strip()
@@ -559,21 +559,13 @@ class SmsScreen(ctk.CTkFrame):
 			self.btn_start.configure(state="normal", text="Chạy Tiến Trình")
 			self.btn_stop.configure(state="disabled")
 
-		license_start = getattr(self.controller, "start_licensed_task", None)
-		if license_start is not None:
-			license_start(
-				"sms",
-				self.run_selenium_process_s2,
-				args=(uid, content, users, settings),
-				on_denied=reset_after_license_denied,
-			)
-		else:
-			selenium_thread = threading.Thread(
-				target=self.run_selenium_process_s2,
-				args=(uid, content, users, settings),
-				daemon=True,
-			)
-			selenium_thread.start()
+		license_run_action(
+			self.controller,
+			"sms",
+			self.run_selenium_process_s2,
+			args=(uid, content, users, settings),
+			on_denied=reset_after_license_denied,
+		)
 
 	def stop(self):
 		self.stop_event.set()

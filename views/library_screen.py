@@ -8,6 +8,7 @@ import customtkinter as ctk
 
 import bot
 from services.data_library import DataLibrary
+from services.license_actions import license_require_action, license_run_action
 from services.post_metrics import METRICS, metric_text
 from views.date_picker import DatePicker
 from views.filter_choice import FilterChoice
@@ -598,8 +599,7 @@ class LibraryScreen:
         box.configure(state="disabled")
 
     def export(self, kind, records):
-        license_require = getattr(self.controller, "license_require", None)
-        if license_require is not None and not license_require("export", self):
+        if not license_require_action(self.controller, "export", self):
             return
         filename = filedialog.asksaveasfilename(defaultextension=".xlsx",
             filetypes=[("Excel", "*.xlsx"), ("CSV", "*.csv")])
@@ -625,13 +625,10 @@ class LibraryScreen:
                 messagebox.showerror("Xuất dữ liệu", error)
             else:
                 self.status.configure(text=f"Đã xuất {len(snapshot)} mục · {filename}")
-        license_start = getattr(self.controller, "start_licensed_task", None)
-        if license_start is not None:
-            license_start(
-                "export",
-                work,
-                on_denied=lambda: queue.put("License không cho phép xuất dữ liệu lúc này."),
-            )
-        else:
-            threading.Thread(target=work, daemon=True).start()
+        license_run_action(
+            self.controller,
+            "export",
+            work,
+            on_denied=lambda: queue.put("License không cho phép xuất dữ liệu lúc này."),
+        )
         self.parent.after(100, poll)

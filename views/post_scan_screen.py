@@ -5,6 +5,7 @@ import customtkinter as ctk
 import threading
 
 import bot
+from services.license_actions import license_require_action, license_run_action
 from services.ui_theme import (
     BG_PANEL,
     ERROR_COLOR,
@@ -353,8 +354,7 @@ class PostScanScreen(ctk.CTkFrame):
         }
 
     def start_post_scan(self):
-        license_require = getattr(self.controller, "license_require", None)
-        if license_require is not None and not license_require("scan_post", self):
+        if not license_require_action(self.controller, "scan_post", self):
             return
         config = self._get_scan_configuration()
         if not config:
@@ -366,20 +366,13 @@ class PostScanScreen(ctk.CTkFrame):
             text="Trạng thái: Đang khởi tạo browser để phân tích bài viết...",
             text_color=WARNING_COLOR,
         )
-        license_start = getattr(self.controller, "start_licensed_task", None)
-        if license_start is not None:
-            license_start(
-                "scan_post",
-                self._run_post_scan_analysis,
-                args=(self.controller.get_uid(), config),
-                on_denied=self.action_bar.mark_idle,
-            )
-        else:
-            threading.Thread(
-                target=self._run_post_scan_analysis,
-                args=(self.controller.get_uid(), config),
-                daemon=True,
-            ).start()
+        license_run_action(
+            self.controller,
+            "scan_post",
+            self._run_post_scan_analysis,
+            args=(self.controller.get_uid(), config),
+            on_denied=self.action_bar.mark_idle,
+        )
 
     def stop_post_scan(self):
         self.stop_event.set()
