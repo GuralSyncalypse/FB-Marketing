@@ -497,6 +497,9 @@ class SmsScreen(ctk.CTkFrame):
 		self.user_list.clear()
 
 	def start_screen_2(self):
+		license_require = getattr(self.controller, "license_require", None)
+		if license_require is not None and not license_require("sms", self):
+			return
 		# Lấy dữ liệu từ giao diện tại luồng chính trước khi truyền vào Thread
 		content = self.txt_content.get("1.0", tk.END).strip()
 		uid = self.controller.ent_uid_shared.get().strip()
@@ -552,12 +555,25 @@ class SmsScreen(ctk.CTkFrame):
 		self.btn_start.configure(state="disabled", text="Đang chạy...")
 		self.progress.set(0)
 
-		selenium_thread = threading.Thread(
-			target=self.run_selenium_process_s2,
-			args=(uid, content, users, settings),
-			daemon=True,
-		)
-		selenium_thread.start()
+		def reset_after_license_denied():
+			self.btn_start.configure(state="normal", text="Chạy Tiến Trình")
+			self.btn_stop.configure(state="disabled")
+
+		license_start = getattr(self.controller, "start_licensed_task", None)
+		if license_start is not None:
+			license_start(
+				"sms",
+				self.run_selenium_process_s2,
+				args=(uid, content, users, settings),
+				on_denied=reset_after_license_denied,
+			)
+		else:
+			selenium_thread = threading.Thread(
+				target=self.run_selenium_process_s2,
+				args=(uid, content, users, settings),
+				daemon=True,
+			)
+			selenium_thread.start()
 
 	def stop(self):
 		self.stop_event.set()

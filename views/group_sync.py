@@ -29,6 +29,11 @@ class GroupSyncMixin:
                 self._group_stop.set()
                 self._group_pending_uid = uid
             return
+        license_require = getattr(self, "license_require", None)
+        if license_require is not None and not license_require(
+            "scan_groups", self, silent=automatic
+        ):
+            return
         self._group_scan_running = True
         self._group_scan_uid = uid
         self._group_stop = threading.Event()
@@ -40,9 +45,29 @@ class GroupSyncMixin:
         self.group_sync_progress.start()
         self.group_stop_button.configure(state="normal")
         self._refresh_groups_window()
-        threading.Thread(target=self.run_scan_groups,
-            args=(uid, self.get_user_agent(), False if automatic else self.is_demo_mode, self._group_stop), daemon=True).start()
+        license_start = getattr(self, "start_licensed_task", None)
+        if license_start is not None:
+            license_start(
+                "scan_groups",
+                self.run_scan_groups,
+                args=(uid, self.get_user_agent(), False if automatic else self.is_demo_mode, self._group_stop),
+                on_denied=self._abort_group_scan_for_license,
+            )
+        else:
+            threading.Thread(target=self.run_scan_groups,
+                args=(uid, self.get_user_agent(), False if automatic else self.is_demo_mode, self._group_stop), daemon=True).start()
         self.after(100, self._poll_group_sync)
+
+    def _abort_group_scan_for_license(self):
+        self._group_scan_running = False
+        try:
+            self.group_sync_progress.stop()
+            self.group_sync_progress.pack_forget()
+            self.group_stop_button.pack_forget()
+            self.group_sync_frame.pack_forget()
+            self.group_sync_status.set("")
+        except Exception:
+            pass
 
     def stop_group_sync(self):
         self._group_pending_uid = ""

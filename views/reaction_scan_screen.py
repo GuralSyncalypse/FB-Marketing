@@ -291,6 +291,9 @@ class ReactionScanScreen(ctk.CTkFrame):
         }
 
     def start_reaction_scan(self):
+        license_require = getattr(self.controller, "license_require", None)
+        if license_require is not None and not license_require("scan_reaction", self):
+            return
         config = self._get_configuration()
         if not config:
             return
@@ -314,11 +317,24 @@ class ReactionScanScreen(ctk.CTkFrame):
             text="Trạng thái: Đang khởi tạo browser để quét reaction...",
             text_color=WARNING_COLOR,
         )
-        threading.Thread(
-            target=self._run_reaction_scan,
-            args=(self.controller.get_uid(), config),
-            daemon=True,
-        ).start()
+        def reset_after_license_denied():
+            self.btn_start.configure(state="normal", text="Bắt đầu quét reaction")
+            self.btn_stop.configure(state="disabled")
+
+        license_start = getattr(self.controller, "start_licensed_task", None)
+        if license_start is not None:
+            license_start(
+                "scan_reaction",
+                self._run_reaction_scan,
+                args=(self.controller.get_uid(), config),
+                on_denied=reset_after_license_denied,
+            )
+        else:
+            threading.Thread(
+                target=self._run_reaction_scan,
+                args=(self.controller.get_uid(), config),
+                daemon=True,
+            ).start()
 
     def stop_reaction_scan(self):
         self.stop_event.set()

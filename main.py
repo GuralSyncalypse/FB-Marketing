@@ -10,6 +10,7 @@ import customtkinter as ctk
 
 import bot
 from services.cookie_store import CookieStore
+from services.license_service import LicenseService
 from services.local_server import start_local_server
 from services.profile_manager import ProfileManager, load_config, save_config
 from services.ui_theme import TitledFrame, apply_theme
@@ -46,6 +47,11 @@ class App(GroupSyncMixin, ctk.CTk):
 
     self.protocol("WM_DELETE_WINDOW", self.__on_close)
 
+    # --- License (khởi động heartbeat nền, không gọi mạng trên main thread) ---
+    self.license = LicenseService()
+    self._license_last_notice = None
+    self.license.startup(self)
+
     # --- Biến cấu hình chung ---
     config = load_config(BASE_DIR)
     self.is_demo_mode = bool(config.get("demo_mode", False))
@@ -79,10 +85,65 @@ class App(GroupSyncMixin, ctk.CTk):
 
     # --- Khởi chạy dịch vụ ngầm ---
     self.after(100, self._process_server_events)
+    self.after(300, self._poll_license_events)
+    if self.license.is_configured() and not self.license.is_valid():
+      self.after(250, lambda: self.license.open_dialog(self))
     start_local_server(
         port=8000,
         on_uid_received_callback=self.on_server_received
     )
+
+  # ================= LICENSE =================
+  def license_require(self, action, parent=None, silent=False):
+    """Kiểm tra license/feature trước khi chạy hành động (gọi trên main thread)."""
+    return self.license.require(action, parent or self, silent=silent)
+
+  def start_licensed_task(self, action, target, args=(), on_denied=None, units=1):
+    """Chạy worker trong thread sau khi trừ quota license."""
+    return self.license.start_task(
+        action, target, args=args, on_denied=on_denied, units=units,
+    )
+
+  def _refresh_license_label(self):
+    btn = getattr(self, "btn_license", None)
+    if btn is None:
+      return
+    try:
+      valid = self.license.is_valid()
+      btn.configure(
+          text=self.license.status_text(),
+          fg_color="#2d6a4f" if valid else "#8b2e2e",
+      )
+    except Exception:
+      pass
+
+  def _handle_license_event(self, event):
+    name = event.get("event")
+    if name in ("locked", "offline_expired"):
+      key = (name, event.get("state"), event.get("code"))
+      if key != self._license_last_notice:
+        self._license_last_notice = key
+        messagebox.showwarning(
+            "License bị khóa",
+            "Không thể quét/ghi/xuất/CRM lúc này: %s"
+            % (event.get("state") or name),
+        )
+    elif name in ("active", "deactivated", "unlicensed", "inactive", "offline"):
+      self._license_last_notice = None
+
+  def _poll_license_events(self):
+    if self._closing:
+      return
+    manager = self.license.manager
+    if manager is not None:
+      while True:
+        event = manager.poll_status()
+        if event is None:
+          break
+        self._handle_license_event(event)
+    self._refresh_license_label()
+    if not self._closing and self.winfo_exists():
+      self.after(500, self._poll_license_events)
 
 
   # Hàm dùng chung
@@ -166,6 +227,7 @@ class App(GroupSyncMixin, ctk.CTk):
     if getattr(self, "_closing", False):
       return
     self._closing = True
+    self.license.shutdown()
     self._group_stop.set()
     self._group_pending_uid = ""
     if hasattr(self, "library_screen"):
@@ -218,17 +280,28 @@ class App(GroupSyncMixin, ctk.CTk):
 
     self.menu_settings = ctk.CTkOptionMenu(
         topbar,
-        values=["Cấu hình hệ thống", "Thoát"],
+        values=["Quản lý License", "Cấu hình hệ thống", "Thoát"],
         command=self._on_settings_menu,
         width=140,
     )
     self.menu_settings.set("Cài đặt")
     self.menu_settings.pack(side="left", padx=8, pady=5)
 
+    self.btn_license = ctk.CTkButton(
+        topbar,
+        text=self.license.status_text(),
+        width=220,
+        command=lambda: self.license.open_dialog(self),
+    )
+    self.btn_license.pack(side="right", padx=8, pady=5)
+    self._refresh_license_label()
+
   def _on_settings_menu(self, choice):
     # Trả nhãn về "Cài đặt" sau mỗi lần chọn
     self.menu_settings.set("Cài đặt")
-    if choice == "Cấu hình hệ thống":
+    if choice == "Quản lý License":
+      self.license.open_dialog(self)
+    elif choice == "Cấu hình hệ thống":
       self.open_settings_window()
     elif choice == "Thoát":
       self.__on_close()
