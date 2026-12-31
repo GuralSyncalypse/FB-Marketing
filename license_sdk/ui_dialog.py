@@ -9,7 +9,7 @@ except Exception:  # pragma: no cover - headless environments
 
 
 class LicenseDialog:
-    """Modal dialog showing plan, expiry, quota and activation controls."""
+    """Modal dialog showing plan, expiry, points and activation controls."""
 
     def __init__(self, parent, manager, modal=True, on_close=None):
         if tk is None:
@@ -36,8 +36,8 @@ class LicenseDialog:
         self.plan_var = tk.StringVar(value='-')
         self.status_var = tk.StringVar(value='-')
         self.expires_var = tk.StringVar(value='-')
-        self.grace_var = tk.StringVar(value='-')
-        self.quota_var = tk.StringVar(value='-')
+        self.points_var = tk.StringVar(value='-')
+        self.next_billing_var = tk.StringVar(value='-')
         self.message_var = tk.StringVar(value='Enter a license key to activate.')
 
         container = tk.Frame(self.window, padx=16, pady=12)
@@ -49,8 +49,8 @@ class LicenseDialog:
             ('Plan:', self.plan_var),
             ('Status:', self.status_var),
             ('Expires:', self.expires_var),
-            ('Offline grace until:', self.grace_var),
-            ('Quota:', self.quota_var),
+            ('Points:', self.points_var),
+            ('Next billing:', self.next_billing_var),
         ]
         for row_index, (label, variable) in enumerate(rows):
             tk.Label(info, text=label, anchor='w').grid(
@@ -164,8 +164,10 @@ class LicenseDialog:
                 self.message_var.set('License refreshed.')
             else:
                 status = self.manager.gate
-                if status.is_valid():
-                    self.message_var.set('Offline: using cached license within grace period.')
+                if getattr(self.manager, 'offline', False):
+                    self.message_var.set('Offline (read-only): writes blocked until reconnected.')
+                elif status.is_valid():
+                    self.message_var.set('License server rejected the request.')
                 else:
                     self.message_var.set('License is not active (%s).' % (status.state,))
 
@@ -190,22 +192,23 @@ class LicenseDialog:
         claims = gate.claims or {}
         valid = gate.is_valid()
         try:
+            plan = getattr(self.manager, 'last_plan', None) or {}
+            plan_code = plan.get('code') or claims.get('plan_code') or '-'
+            plan_name = plan.get('name') or claims.get('tier') or ''
             self.plan_var.set(
-                '%s (%s)' % (claims.get('plan_name') or '-', claims.get('plan_code') or '-')
-                if claims else '-'
+                '%s (%s)' % (plan_name, plan_code) if plan_name else str(plan_code)
             )
-            self.status_var.set('Active' if valid else gate.state)
-            self.expires_var.set(claims.get('expires_at') or 'Never' if claims else '-')
-            self.grace_var.set(claims.get('grace_until') or '-' if claims else '-')
-            if claims:
-                remaining = claims.get('quota_remaining')
-                if remaining is None or remaining == -1:
-                    quota_text = 'Unlimited'
-                else:
-                    quota_text = '%s / %s remaining' % (remaining, claims.get('quota_limit', '?'))
-            else:
-                quota_text = '-'
-            self.quota_var.set(quota_text)
+            status_text = 'Active' if valid else gate.state
+            if getattr(self.manager, 'offline', False):
+                status_text += ' (offline)'
+            self.status_var.set(status_text)
+            license_data = getattr(self.manager, 'last_license', None) or {}
+            expires = license_data.get('expires_at') or claims.get('exp')
+            self.expires_var.set(str(expires) if expires else '-')
+            billing = getattr(self.manager, 'last_billing', None) or {}
+            points = billing.get('points_remaining')
+            self.points_var.set('-' if points is None else str(points))
+            self.next_billing_var.set(str(billing.get('next_billing_at') or '-'))
             if not keep_message or not self.message_var.get():
                 if valid:
                     self.message_var.set('License is active.')
@@ -221,9 +224,7 @@ class LicenseDialog:
         if name == 'active':
             self.message_var.set('License refreshed.')
         elif name == 'offline':
-            self.message_var.set('Offline: using cached license within grace period.')
-        elif name == 'offline_expired':
-            self.message_var.set('Offline grace period expired. Connect and refresh.')
+            self.message_var.set('Offline (read-only): writes blocked until reconnected.')
         elif name == 'locked':
             self.message_var.set('License is %s: %s' % (
                 event.get('state') or 'inactive', event.get('message') or '',

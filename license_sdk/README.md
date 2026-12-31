@@ -14,11 +14,11 @@ Package độc lập (chỉ dùng thư viện chuẩn Python) để tích hợp 
 | `fingerprint.py` | Tạo `fingerprint_hash` ổn định theo OS/hardware + `app_salt` |
 | `client.py` | Gọi `activate`, `heartbeat`, `consume` (timeout, retry backoff, ký HMAC) |
 | `storage.py` | Lưu token/state đã mã hóa + MAC; ưu tiên OS keyring, fallback file local |
-| `guards.py` | `FeatureGate`: verify token, kiểm tra state/grace_until, gate feature/quota |
+| `guards.py` | `FeatureGate`: verify token, kiểm tra state/exp, gate feature và offline read-only |
 | `manager.py` | `LicenseManager`: load cache, heartbeat daemon (`queue.Queue`), consume, deactivate |
 | `integration.py` | `create_license_manager` / `bootstrap_license` helper cho entrypoint |
 | `ui_dialog.py` | Modal tkinter: nhập key, plan/hạn/quota, Refresh/Deactivate/Activate |
-| `tests/test_sdk.py` | Unittest cho verify token, offline grace, storage, client, manager |
+| `tests/test_sdk.py` | Unittest cho verify token, offline read-only, storage, client, heartbeat/consume, manager |
 
 ## Cấu hình & khởi động trong app tkinter
 
@@ -66,18 +66,21 @@ except (LicenseInactive, FeatureDenied) as exc:
 # Gọi consume trong worker thread (không gọi trên main thread tkinter):
 # idempotency_key nên sinh 1 lần cho mỗi batch và giữ nguyên khi retry.
 idem = new_batch_idempotency_key()
-manager.consume(units=batch_size, action_code='fb_scrape_batch', idempotency_key=idem)
+manager.consume('fb_scan_uid', units=1, idempotency_key=idem)
 ```
 
-2. **Khi heartbeat trả revoked/expired/suspended hoặc mất mạng quá
-   `grace_until`:** `manager.gate.writes_blocked` thành `True`,
-   `gate.require(...)`/`manager.consume(...)` raise `LicenseInactive`. UI có thể
-   poll `manager.poll_status()` hoặc dialog tự poll để cập nhật trạng thái; dữ liệu
-   đã hiển thị không bị xóa.
+2. **Khi heartbeat trả revoked/expired/suspended hoặc mất mạng:**
+   - revoked/expired/suspended/POINTS_EXHAUSTED: `manager.gate.writes_blocked`
+     thành `True`, `gate.require(...)` raise `LicenseInactive` (hoặc
+     `FeatureDenied` nếu gói thiếu feature); token cache bị xóa khỏi state.
+   - mất mạng: `manager.offline=True`, gate chuyển `offline_read_only`;
+     `require`/`require_write`/`consume` raise `OfflineReadOnly`, còn
+     `require_read` vẫn đọc cache. UI có thể poll `manager.poll_status()` hoặc
+     dialog tự poll; dữ liệu đã hiển thị không bị xóa.
 
 3. **UI không bị block khi mất mạng:** `LicenseDialog` chạy mọi network call trong
-   worker thread và cập nhật widget qua `root.after(0, ...)`. Khi offline trong
-   `grace_until`, `gate.is_valid()` vẫn `True` và app tiếp tục dùng token cache.
+   worker thread và cập nhật widget qua `root.after(0, ...)`. Không có offline
+   grace cho ghi/consume: mất mạng là chặn ghi cho tới khi heartbeat thành công.
 
 ## Ghi chú thiết kế
 
@@ -88,8 +91,8 @@ manager.consume(units=batch_size, action_code='fb_scrape_batch', idempotency_key
   `fingerprint_hash`; keyring OS được ưu tiên nếu import được và backend hoạt
   động, nếu không sẽ fallback file `~/.sales_license_sdk/state_<fp>.dat`.
 - Không ghi raw license key vào log.
-- `monthly_quota` tính theo `units` truyền vào `consume`; `0` = không giới hạn
-  (`quota_remaining = -1`).
+- Điểm do server quản lý: trừ duy trì mỗi 24h (`daily_point_cost`) và trừ theo
+  action qua `manager.consume(action_code, units, idempotency_key)`.
 
 ## Chạy test
 

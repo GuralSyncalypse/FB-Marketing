@@ -1,7 +1,7 @@
 import time
 
 from .crypto import claims_validity, verify_token
-from .errors import FeatureDenied, LicenseError, LicenseInactive
+from .errors import FeatureDenied, LicenseError, LicenseInactive, OfflineReadOnly
 
 
 def _normalize_feature(feature):
@@ -9,7 +9,6 @@ def _normalize_feature(feature):
     if name.startswith('allow_'):
         name = name[len('allow_'):]
     aliases = {
-        'allow_crm_push': 'crm_push',
         'allow_multi_source': 'multi_source',
         'allow_advanced_export': 'advanced_export',
     }
@@ -20,14 +19,29 @@ _LOCK_CODE_STATES = {
     'LICENSE_REVOKED': 'revoked',
     'LICENSE_EXPIRED': 'expired',
     'LICENSE_SUSPENDED': 'suspended',
+    'DEVICE_REVOKED': 'revoked',
+    'LICENSE_NOT_ACTIVE': 'inactive',
+    'POINTS_EXHAUSTED': 'expired',
 }
+
+_LOCK_STATES = ('revoked', 'expired', 'suspended', 'inactive')
+
+
+def _feature_enabled(features, key):
+    """Token `features` may be a dict (code -> bool) or a list of codes."""
+    if isinstance(features, dict):
+        return bool(features.get(key))
+    if isinstance(features, (list, tuple, set)):
+        return key in features
+    return False
 
 
 class FeatureGate:
     """Evaluate signed token claims and gate application features.
 
-    The gate never trusts local unsigned plan/active flags. It only reads claims
-    from a token that passed HMAC verification in `load_token`.
+    v2 tokens only carry sub, plan_code, tier, features, fingerprint_hash,
+    iat, exp. License state (revoked/suspended/expired) comes from server
+    responses via `update_from_payload`; billing points live server-side.
     """
 
     def __init__(self, token_secret, expected_fingerprint, clock=time.time):
@@ -42,6 +56,19 @@ class FeatureGate:
         self._locked_state = None
         self._locked_reason = None
         self._last_error = None
+        self.operation_mode = 'online'
+
+    # ------------------------------------------------------------------
+    # Operation mode (v2.1.0 OfflineReadOnly)
+    # ------------------------------------------------------------------
+    def set_operation_mode(self, mode):
+        """`'online'` or `'offline_read_only'` (set by LicenseManager)."""
+        self.operation_mode = 'offline_read_only' if mode == 'offline_read_only' else 'online'
+        return self.operation_mode
+
+    @property
+    def offline_read_only(self):
+        return self.operation_mode == 'offline_read_only'
 
     # ------------------------------------------------------------------
     # Token lifecycle
@@ -51,6 +78,7 @@ class FeatureGate:
         self._locked_state = None
         self._locked_reason = None
         self._last_error = None
+        self.operation_mode = 'online'
 
     def lock(self, state, reason=None):
         self._locked_state = state or 'inactive'
@@ -72,7 +100,7 @@ class FeatureGate:
         """Verify a signed token, bind it to this device and evaluate validity.
 
         Raises TokenError when the token is malformed, forged or bound to a
-        different fingerprint. Returns True/False for state/grace validity.
+        different fingerprint. Returns True/False for state/expiry validity.
         """
         claims = verify_token(
             token, self.token_secret, expected_fingerprint=self.expected_fingerprint,
@@ -101,36 +129,20 @@ class FeatureGate:
         return self._apply_invalid(reason)
 
     def update_from_payload(self, payload, now=None):
-        """Apply a server API response (heartbeat/activation/consume)."""
+        """Apply a server API response (heartbeat/activation/error)."""
         if not isinstance(payload, dict):
             return False
         if payload.get('ok') and payload.get('token'):
             return self.load_token(payload['token'], now=now)
-        state = payload.get('state')
+        license_data = payload.get('license') if isinstance(payload.get('license'), dict) else {}
+        state = payload.get('state') or license_data.get('state')
         error = payload.get('error') if isinstance(payload.get('error'), dict) else {}
-        if state in ('revoked', 'expired', 'suspended'):
+        if state in _LOCK_STATES:
             return self.lock(state, error.get('code') or state)
         code = error.get('code')
         if code in _LOCK_CODE_STATES:
             return self.lock(_LOCK_CODE_STATES[code], code)
         return False
-
-    def update_quota(self, payload):
-        if not self._claims or not isinstance(payload, dict):
-            return
-        if 'quota_remaining' in payload:
-            self._claims['quota_remaining'] = payload['quota_remaining']
-        quota = payload.get('quota')
-        if isinstance(quota, dict):
-            mapping = {
-                'remaining': 'quota_remaining',
-                'limit': 'quota_limit',
-                'used': 'quota_used',
-                'period': 'quota_period',
-            }
-            for source, target in mapping.items():
-                if source in quota:
-                    self._claims[target] = quota[source]
 
     # ------------------------------------------------------------------
     # Views of claims
@@ -143,9 +155,12 @@ class FeatureGate:
     def state(self):
         if self._locked_state:
             return self._locked_state
-        if self._claims:
-            return self._claims.get('state')
-        return 'unlicensed'
+        if not self._claims:
+            return 'unlicensed'
+        valid, reason = claims_validity(self._claims, self._clock())
+        if valid:
+            return 'active'
+        return 'expired' if reason == 'expired' else (reason or 'inactive')
 
     @property
     def locked_reason(self):
@@ -157,59 +172,55 @@ class FeatureGate:
 
     @property
     def writes_blocked(self):
-        return not self.is_valid()
+        return not self.is_valid() or self.offline_read_only
 
     @property
     def plan_code(self):
         return (self._claims or {}).get('plan_code')
 
     @property
-    def quota_remaining(self):
-        if not self._claims:
-            return 0
-        value = self._claims.get('quota_remaining')
-        return -1 if value is None else value
-
-    @property
-    def quota_limit(self):
-        if not self._claims:
-            return 0
-        return self._claims.get('quota_limit') or 0
-
-    @property
-    def quota_unlimited(self):
-        return self.quota_remaining == -1 or (self.quota_remaining < 0)
+    def tier(self):
+        return (self._claims or {}).get('tier')
 
     # ------------------------------------------------------------------
     # Feature gates
     # ------------------------------------------------------------------
-    def _ensure_valid(self, now=None):
+    def _ensure_valid(self, now=None, write=True):
         if not self.is_valid(now):
             raise LicenseInactive(
                 self._locked_reason or 'inactive', state=self.state,
             )
+        if write and self.offline_read_only:
+            raise OfflineReadOnly(
+                'offline_read_only', state=self.state,
+            )
 
-    def require(self, feature, now=None):
-        self._ensure_valid(now)
+    def require(self, feature, now=None, write=True):
+        """Gate a feature. `write=True` (default) also blocks when offline.
+
+        In OfflineReadOnly mode `require` raises `OfflineReadOnly`; use
+        `require_read(...)` for operations that only read the local cache.
+        """
+        self._ensure_valid(now, write=write)
         features = self._claims.get('features') or {}
         key = _normalize_feature(feature)
-        if not features.get(key):
+        if not _feature_enabled(features, key):
             raise FeatureDenied(feature)
         return True
 
+    def require_read(self, feature, now=None):
+        """Allow reading cached data while the token is valid, even offline."""
+        return self.require(feature, now=now, write=False)
+
     def has_feature(self, feature, now=None):
         try:
-            return self.require(feature, now=now)
+            return self.require(feature, now=now, write=False)
         except LicenseError:
             return False
 
     @property
     def allow_fb_scrape(self):
         return self.has_feature('fb_scrape')
-
-    @property
-    def allow_crm_push(self):
-        return self.has_feature('crm_push')
 
     @property
     def allow_multi_source(self):
@@ -219,15 +230,6 @@ class FeatureGate:
     def allow_advanced_export(self):
         return self.has_feature('advanced_export')
 
-    def can_consume(self, units=1, now=None):
-        if isinstance(units, bool) or not isinstance(units, int) or units < 1:
-            return False
-        if not self.is_valid(now):
-            return False
-        if self.quota_unlimited:
-            return True
-        return self.quota_remaining >= units
-
     def require_write(self, now=None):
-        self._ensure_valid(now)
+        self._ensure_valid(now, write=True)
         return True

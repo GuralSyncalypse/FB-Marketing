@@ -19,6 +19,7 @@ from .errors import (
     LicenseError,
     LicenseInactive,
     NetworkError,
+    OfflineReadOnly,
     StorageError,
     TokenError,
 )
@@ -38,6 +39,7 @@ __all__ = [
     'LicenseInactive',
     'LicenseManager',
     'NetworkError',
+    'OfflineReadOnly',
     'StateStore',
     'StorageError',
     'TokenError',

@@ -19,7 +19,7 @@ class NetworkError(LicenseError):
 
 
 class LicenseInactive(LicenseError):
-    """The license is revoked, expired, suspended, or outside offline grace."""
+    """The license is inactive, revoked, expired, suspended or out of points."""
 
     def __init__(self, reason='inactive', state=None):
         self.reason = reason
@@ -33,6 +33,22 @@ class FeatureDenied(LicenseError):
     def __init__(self, feature):
         self.feature = feature
         super().__init__('License plan does not allow feature: %s' % feature)
+
+
+class OfflineReadOnly(LicenseError):
+    """The license server is unreachable: reads are allowed, writes are not.
+
+    v2.1.0 has no offline grace for writes. Cached tokens may still be read
+    via `gate.require_read(...)` / `gate.has_feature(...)`, but `require(...)`
+    and `require_write()` raise this error while `manager.offline` is True.
+    """
+
+    def __init__(self, reason='offline_read_only', state=None):
+        self.reason = reason
+        self.state = state or reason
+        super().__init__(
+            'License is offline (read-only): writes are blocked until reconnected.',
+        )
 
 
 class LicenseApiError(LicenseError):

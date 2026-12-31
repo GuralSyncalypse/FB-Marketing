@@ -216,7 +216,7 @@ class DevelopScreen(ctk.CTkFrame):
         return checked_items
 
     def dev_start(self):
-        if not license_require_action(self.controller, "share", self):
+        if not license_require_action(self.controller, "bulk_share", self):
             return
         # Lấy dữ liệu từ giao diện tại luồng chính trước khi truyền vào Thread
         content = self.txt_content.get("1.0", tk.END).strip()
@@ -231,7 +231,7 @@ class DevelopScreen(ctk.CTkFrame):
         # daemon=True để khi tắt app tkinter thì tiến trình Selenium này cũng tự tắt theo
         license_run_action(
             self.controller,
-            "share",
+            "bulk_share",
             self.run_selenium_process,
             args=(uid, content),
             on_denied=self.reset_ui_buttons,

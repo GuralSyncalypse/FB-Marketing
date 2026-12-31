@@ -99,7 +99,7 @@ class App(GroupSyncMixin, ctk.CTk):
     return self.license.require(action, parent or self, silent=silent)
 
   def start_licensed_task(self, action, target, args=(), on_denied=None, units=1):
-    """Chạy worker trong thread sau khi trừ quota license."""
+    """Chạy worker trong thread sau khi server trừ điểm (`/consume`) cho action."""
     return self.license.start_task(
         action, target, args=args, on_denied=on_denied, units=units,
     )
@@ -119,16 +119,23 @@ class App(GroupSyncMixin, ctk.CTk):
 
   def _handle_license_event(self, event):
     name = event.get("event")
-    if name in ("locked", "offline_expired"):
+    if name in ("locked", "offline"):
       key = (name, event.get("state"), event.get("code"))
       if key != self._license_last_notice:
         self._license_last_notice = key
-        messagebox.showwarning(
-            "License bị khóa",
-            "Không thể quét/ghi/xuất/CRM lúc này: %s"
-            % (event.get("state") or name),
-        )
-    elif name in ("active", "deactivated", "unlicensed", "inactive", "offline"):
+        if name == "offline":
+          messagebox.showwarning(
+              "License offline (chỉ đọc)",
+              "Không kết nối được license server. Chỉ được đọc dữ liệu cache; "
+              "thao tác quét/ghi/xuất bị chặn cho tới khi kết nối lại.",
+          )
+        else:
+          messagebox.showwarning(
+              "License bị khóa",
+              "Không thể quét/ghi/xuất/CRM lúc này: %s"
+              % (event.get("state") or name),
+          )
+    elif name in ("active", "deactivated", "unlicensed", "inactive"):
       self._license_last_notice = None
 
   def _poll_license_events(self):

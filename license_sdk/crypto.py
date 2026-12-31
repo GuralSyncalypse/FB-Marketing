@@ -119,20 +119,19 @@ def verify_token(token, secret, expected_fingerprint=None):
 
 
 def claims_validity(claims, now=None):
-    """Return (is_valid, reason). Offline grace and state are enforced here."""
+    """Return (is_valid, reason) for a v2 license token.
+
+    v2 tokens only contain: sub, plan_code, tier, features, fingerprint_hash,
+    iat, exp. There is no state/quota/grace in the token; license state comes
+    from server responses, and billing points live in the server response.
+    """
     if not isinstance(claims, dict) or not claims:
         return False, 'no_token'
-    state = claims.get('state')
-    if state in ('revoked', 'expired', 'suspended'):
-        return False, 'state:%s' % state
-    if state != 'active':
-        return False, 'state:%s' % (state or 'unknown')
     if now is None:
         now = time.time()
-    grace_until = parse_iso_epoch(claims.get('grace_until'))
-    if grace_until is None or now > grace_until:
-        return False, 'grace_expired'
-    expires_at = parse_iso_epoch(claims.get('expires_at'))
-    if expires_at is not None and now > expires_at:
+    expires_at = parse_iso_epoch(claims.get('exp'))
+    if expires_at is None:
+        return False, 'no_exp'
+    if now > expires_at:
         return False, 'expired'
     return True, None
